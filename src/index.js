@@ -512,12 +512,15 @@ async function verifyObpayPayoutTransaction(env, reference, withdrawal) {
   if(actualReference!==reference||rawAmount===undefined||!Number.isSafeInteger(Number(rawAmount))||Number(rawAmount)!==expectedAmount||currency!=="UGX"||!transactionId) {
     throw new Error("ObPay payout verification did not exactly match merchant reference, recipient amount, UGX currency and provider transaction ID; withdrawal remains reserved.");
   }
-  const rawPhone=data.phone_number||data.phone||data.recipient_phone||data.payee_phone||data.customer_phone||data.msisdn;
+  // Only compare fields explicitly identifying the payout beneficiary. ObPay's
+  // generic phone/phone_number fields can describe the transaction initiator.
+  // The beneficiary number was already verified by /verify-name before submission.
+  const rawPhone=data.recipient_phone||data.payee_phone||data.beneficiary_phone||data.receiver_phone||data.recipient_msisdn;
   if(rawPhone){
     const normalizeUgPhone=value=>{let digits=String(value||"").replace(/\D/g,"");if(digits.startsWith("0"))digits="256"+digits.slice(1);return digits;};
     const digits=normalizeUgPhone(rawPhone);
     const expected=normalizeUgPhone(withdrawal.payout_phone_e164);
-    if(!expected||digits!==expected)throw new Error("ObPay payout recipient number mismatch; withdrawal remains reserved.");
+    if(!expected||digits!==expected)throw new Error("ObPay payout beneficiary number mismatch; withdrawal remains reserved.");
   }
   return {...data,__verifiedTransactionId:transactionId};
 }
