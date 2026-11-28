@@ -292,17 +292,17 @@ function providerStatus(value) {
   return "pending";
 }
 async function postDepositCredit(env, deposit, provider) {
-  const rawAmount=provider.amount ?? provider.amount_minor ?? provider.transaction_amount;
-  const rawCurrency=provider.currency;
-  const rawReference=provider.reference ?? provider.provider_reference ?? provider.transaction_reference ?? provider.merchant_reference;
-  const rawPhone=provider.phone ?? provider.phone_number ?? provider.payer_phone ?? provider.customer_phone;
+  const rawAmount=provider.amount_minor ?? provider.amount ?? provider.transaction_amount ?? provider.paid_amount ?? provider.collected_amount;
+  const rawCurrency=provider.currency ?? provider.currency_code;
+  const rawReference=provider.reference ?? provider.provider_reference ?? provider.transaction_reference ?? provider.merchant_reference ?? provider.merchantReference ?? provider.order_reference;
+  const rawPhone=provider.phone ?? provider.phone_number ?? provider.payer_phone ?? provider.customer_phone ?? provider.msisdn;
   if (rawAmount===undefined || rawAmount===null || rawCurrency===undefined || !rawReference || !rawPhone) {
     throw new Error("ObPay verification omitted required amount, currency, merchant reference or payer phone; deposit remains uncredited.");
   }
   const amount=Number(rawAmount);
   const currency=String(rawCurrency).toUpperCase();
   const providerRef=String(rawReference);
-  const providerId=String(provider.transaction_id || provider.transactionId || provider.id || provider.provider_transaction_id || "");
+  const providerId=String(provider.transaction_id || provider.transactionId || provider.id || provider.provider_transaction_id || provider.providerTransactionId || provider.oboTransactionId || "");
   const normalizeUgPhone=value=>{let digits=String(value||"").replace(/\D/g,"");if(digits.startsWith("0"))digits="256"+digits.slice(1);return digits;};
   const providerPhone=normalizeUgPhone(rawPhone);
   const expectedPhone=normalizeUgPhone(deposit.payment_phone_e164);
