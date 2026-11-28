@@ -475,7 +475,13 @@ async function reconcilePendingObpay(env) {
       const status=verifiedStatus==="pending"?await eventStatusFor(row.reference):verifiedStatus;
       if(status==="success"){await postDepositCredit(env,row,p);await markEvents(row.reference);completedDeposits++;}
       else if(status==="failed"){await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='failed',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();await markEvents(row.reference);failed++;}
-    }catch(error){console.warn("Pending ObPay deposit reconciliation deferred:",row.reference,String(error).slice(0,160));}
+    }catch(error){
+      const message=String(error);
+      if(/ObPay HTTP 404: No transaction with that reference/i.test(message)){
+        await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='not_found',review_note='ObPay returned 404: no transaction exists for this reference. No deposit was collected.',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();
+        await markEvents(row.reference);failed++;
+      }else console.warn("Pending ObPay deposit reconciliation deferred:",row.reference,message.slice(0,160));
+    }
   }
   const completed=await env.DB.prepare("SELECT * FROM deposit_requests WHERE status='completed' ORDER BY updated_at DESC LIMIT 100").all();
   for(const row of completed.results||[]){try{await qualifyReferralCommissions(env,row);}catch(error){console.warn("Referral commission reconciliation deferred:",row.reference,String(error).slice(0,160));}}
