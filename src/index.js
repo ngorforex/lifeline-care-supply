@@ -286,9 +286,9 @@ async function obpay(env, path, method="GET", payload=null, allowUncertain=false
   return data.data || data.result || data.transaction || data.payment || data;
 }
 function providerStatus(value) {
-  const s=String(value||"").trim().toLowerCase().replace(/[_\\s]+/g,".");
-  if (["success","successful","completed","complete","paid","settled"].includes(s) || /(?:^|\\.)success(?:ful)?$/.test(s) || /(?:^|\\.)completed$/.test(s)) return "success";
-  if (["failed","failure","rejected","cancelled","canceled","expired","closed"].includes(s) || /(?:^|\\.)(?:failed|failure|rejected|cancelled|canceled|expired)$/.test(s)) return "failed";
+  const s=String(value||"").trim().toLowerCase().replace(/[_\s]+/g,".");
+  if (["success","successful","completed","complete","paid","settled"].includes(s) || /(?:^|\.)success(?:ful)?$/.test(s) || /(?:^|\.)completed$/.test(s)) return "success";
+  if (["failed","failure","rejected","cancelled","canceled","expired","closed"].includes(s) || /(?:^|\.)(?:failed|failure|rejected|cancelled|canceled|expired)$/.test(s)) return "failed";
   return "pending";
 }
 async function postDepositCredit(env, deposit, provider) {
@@ -394,12 +394,15 @@ async function handleObpayWebhook(request, env) {
     const deposit=await env.DB.prepare("SELECT * FROM deposit_requests WHERE reference=? LIMIT 1").bind(reference).first();
     const withdrawal=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE reference=? LIMIT 1").bind(reference).first();
     if(deposit){
-      const verified=await confirmObpayTransaction(env,reference);
-      const finalStatus=providerStatus(verified.status||verified.payment_status||verified.state||eventStatus||eventType);
-      if(finalStatus==="failed") await env.DB.prepare("UPDATE deposit_requests SET provider_status='failed',status='rejected',updated_at=? WHERE id=? AND status='pending'").bind(now,deposit.id).run();
+      const verified=await verifyObpayDepositTransaction(env,reference,deposit);
+      const verifiedStatus=providerStatus(verified.status||verified.payment_status||verified.state);
+      const finalStatus=verifiedStatus==="pending"?eventStatus:verifiedStatus;
+      if(finalStatus==="success") await postDepositCredit(env,deposit,verified);
+      else if(finalStatus==="failed") await env.DB.prepare("UPDATE deposit_requests SET provider_status='failed',status='rejected',updated_at=? WHERE id=? AND status='pending'").bind(now,deposit.id).run();
     }else if(withdrawal){
       const verified=await verifyObpayPayoutTransaction(env,reference,withdrawal);
-      const finalStatus=providerStatus(verified.status||verified.payment_status||verified.state||eventStatus||eventType);
+      const verifiedStatus=providerStatus(verified.status||verified.payment_status||verified.state);
+      const finalStatus=verifiedStatus==="pending"?eventStatus:verifiedStatus;
       if(finalStatus==="success"){
         await settleWithdrawal(env,withdrawal);
         await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',updated_at=? WHERE id=? AND status IN ('approved','pending')").bind(verified.__verifiedTransactionId,reference,now,withdrawal.id).run();
@@ -493,7 +496,7 @@ async function verifyObpayPayoutTransaction(env, reference, withdrawal) {
   }
   const rawPhone=data.phone_number||data.phone||data.recipient_phone||data.payee_phone||data.customer_phone||data.msisdn;
   if(rawPhone){
-    const normalizeUgPhone=value=>{let digits=String(value||"").replace(/\\D/g,"");if(digits.startsWith("0"))digits="256"+digits.slice(1);return digits;};
+    const normalizeUgPhone=value=>{let digits=String(value||"").replace(/\D/g,"");if(digits.startsWith("0"))digits="256"+digits.slice(1);return digits;};
     const digits=normalizeUgPhone(rawPhone);
     const expected=normalizeUgPhone(withdrawal.payout_phone_e164);
     if(!expected||digits!==expected)throw new Error("ObPay payout recipient number mismatch; withdrawal remains reserved.");
