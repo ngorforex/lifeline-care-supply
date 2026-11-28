@@ -459,14 +459,22 @@ async function recordObpayHealth(env) {
 
 async function reconcilePendingObpay(env) {
   const deposits=await env.DB.prepare("SELECT * FROM deposit_requests WHERE status='pending' AND payment_method='ObPay Mobile Money' ORDER BY created_at LIMIT 100").all();
-  const withdrawals=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE status='approved' AND payout_method='ObPay Mobile Money' ORDER BY created_at LIMIT 100").all();
+  const withdrawals=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE status IN ('approved','pending') AND payout_method='ObPay Mobile Money' ORDER BY created_at LIMIT 100").all();
   let completedDeposits=0,completedWithdrawals=0,failed=0;
+  const eventStatusFor=async reference=>{
+    const event=await env.DB.prepare("SELECT event_type FROM provider_webhook_events WHERE provider='obpay' AND provider_reference=? AND processed_at IS NULL ORDER BY received_at DESC LIMIT 1").bind(reference).first();
+    return providerStatus(event?.event_type);
+  };
+  const markEvents=async reference=>{
+    await env.DB.prepare("UPDATE provider_webhook_events SET processed_at=? WHERE provider='obpay' AND provider_reference=? AND processed_at IS NULL").bind(new Date().toISOString(),reference).run();
+  };
   for(const row of deposits.results||[]){
     try{
       const p=await verifyObpayDepositTransaction(env,row.reference,row);
-      const status=providerStatus(p.status||p.payment_status||p.state);
-      if(status==="success"){await postDepositCredit(env,row,p);completedDeposits++;}
-      else if(status==="failed"){await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='failed',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();failed++;}
+      const verifiedStatus=providerStatus(p.status||p.payment_status||p.state);
+      const status=verifiedStatus==="pending"?await eventStatusFor(row.reference):verifiedStatus;
+      if(status==="success"){await postDepositCredit(env,row,p);await markEvents(row.reference);completedDeposits++;}
+      else if(status==="failed"){await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='failed',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();await markEvents(row.reference);failed++;}
     }catch(error){console.warn("Pending ObPay deposit reconciliation deferred:",row.reference,String(error).slice(0,160));}
   }
   const completed=await env.DB.prepare("SELECT * FROM deposit_requests WHERE status='completed' ORDER BY updated_at DESC LIMIT 100").all();
@@ -474,9 +482,13 @@ async function reconcilePendingObpay(env) {
   for(const row of withdrawals.results||[]){
     try{
       const p=await verifyObpayPayoutTransaction(env,row.reference,row);
-      const status=providerStatus(p.status||p.payment_status||p.state);
-      if(status==="success"){await settleWithdrawal(env,row);await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,status='completed',provider_status='successful',updated_at=? WHERE id=? AND status='approved'").bind(p.__verifiedTransactionId,new Date().toISOString(),row.id).run();completedWithdrawals++;}
-      else if(status==="failed"){await releaseWithdrawal(env,row,"ObPay payout failed");failed++;}
+      const verifiedStatus=providerStatus(p.status||p.payment_status||p.state);
+      const status=verifiedStatus==="pending"?await eventStatusFor(row.reference):verifiedStatus;
+      if(status==="success"){
+        await settleWithdrawal(env,row);
+        await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',updated_at=? WHERE id=? AND status IN ('approved','pending')").bind(p.__verifiedTransactionId,row.reference,new Date().toISOString(),row.id).run();
+        await markEvents(row.reference);completedWithdrawals++;
+      }else if(status==="failed"){await releaseWithdrawal(env,row,"ObPay payout failed");await markEvents(row.reference);failed++;}
     }catch(error){console.warn("Pending ObPay payout reconciliation deferred:",row.reference,String(error).slice(0,160));}
   }
   return {completedDeposits,completedWithdrawals,failed};
