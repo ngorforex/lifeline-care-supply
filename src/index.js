@@ -286,9 +286,9 @@ async function obpay(env, path, method="GET", payload=null, allowUncertain=false
   return data.data || data.result || data.transaction || data.payment || data;
 }
 function providerStatus(value) {
-  const s=String(value||"").toLowerCase();
-  if (["success","successful","completed","complete","paid","settled"].includes(s)) return "success";
-  if (["failed","failure","rejected","cancelled","canceled","expired"].includes(s)) return "failed";
+  const s=String(value||"").trim().toLowerCase().replace(/[_\\s]+/g,".");
+  if (["success","successful","completed","complete","paid","settled"].includes(s) || /(?:^|\\.)success(?:ful)?$/.test(s) || /(?:^|\\.)completed$/.test(s)) return "success";
+  if (["failed","failure","rejected","cancelled","canceled","expired","closed"].includes(s) || /(?:^|\\.)(?:failed|failure|rejected|cancelled|canceled|expired)$/.test(s)) return "failed";
   return "pending";
 }
 async function postDepositCredit(env, deposit, provider) {
@@ -352,10 +352,11 @@ async function qualifyReferralCommissions(env, deposit) {
     .bind(new Date().toISOString(),deposit.investor_id).run();
 }
 async function verifyObpayDepositTransaction(env, reference, deposit) {
-  const data=await obpay(env,"/transactions/"+encodeURIComponent(reference));
-  const actualReference=String(data.reference||data.provider_reference||data.transaction_reference||"");
-  const rawAmount=data.amount??data.amount_minor??data.transaction_amount;
-  const currency=String(data.currency||"").toUpperCase();
+  const response=await obpay(env,"/transactions/"+encodeURIComponent(reference));
+  const data=response.transaction||response.payment||response.collection||response;
+  const actualReference=String(data.reference||data.provider_reference||data.transaction_reference||data.merchant_reference||data.merchantReference||data.order_reference||"");
+  const rawAmount=data.amount_minor??data.amount??data.transaction_amount??data.paid_amount??data.collected_amount;
+  const currency=String(data.currency||data.currency_code||"").toUpperCase();
   if(actualReference!==reference||rawAmount===undefined||!Number.isSafeInteger(Number(rawAmount))||Number(rawAmount)!==Number(deposit.amount_minor)||currency!=="UGX") {
     throw new Error("ObPay deposit verification did not exactly match reference, amount and UGX currency; deposit status remains unchanged.");
   }
@@ -377,12 +378,14 @@ async function handleObpayWebhook(request, env) {
   const digest=toHex(new Uint8Array(await crypto.subtle.sign("HMAC",key,encoder.encode(raw))));
   if(!constantTimeEqual(digest,signature)) return json({error:"Invalid webhook signature."},401);
   let payload;try{payload=JSON.parse(raw);}catch{return json({error:"Invalid webhook JSON."},400);}
-  const event=payload.data||payload.payload||payload;
-  const reference=String(event.reference||event.merchant_reference||event.transaction_reference||"");
+  const envelope=payload.data||payload.payload||payload;
+  const event=envelope.transaction||envelope.payout||envelope.payment||envelope;
+  const reference=String(event.reference||event.provider_reference||event.transaction_reference||event.merchant_reference||event.merchantReference||event.order_reference||envelope.reference||envelope.merchant_reference||"");
   if(!reference) return json({error:"Webhook reference is missing."},400);
-  const eventStatus=providerStatus(event.status||event.payment_status);
+  const eventType=String(payload.event||payload.type||envelope.event||envelope.type||event.event_type||event.type||"");
+  const eventStatus=providerStatus(event.status||event.payment_status||event.state||eventType);
   const hash=await sha256(raw);
-  const eventId=String(payload.event_id||payload.id||event.event_id||event.transaction_id||reference+":"+eventStatus+":"+hash);
+  const eventId=String(payload.event_id||payload.id||envelope.event_id||event.event_id||event.transaction_id||event.transactionId||reference+":"+eventStatus+":"+hash);
   const now=new Date().toISOString();
   const inserted=await env.DB.prepare("INSERT OR IGNORE INTO provider_webhook_events(id,provider,provider_event_id,provider_reference,event_type,payload_hash,received_at) VALUES(?,'obpay',?,?,?,?,?)")
     .bind(crypto.randomUUID(),eventId,reference,String(payload.event||payload.type||eventStatus),hash,now).run();
@@ -392,13 +395,15 @@ async function handleObpayWebhook(request, env) {
     const withdrawal=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE reference=? LIMIT 1").bind(reference).first();
     if(deposit){
       const verified=await confirmObpayTransaction(env,reference);
-      const finalStatus=providerStatus(verified.status||verified.payment_status||verified.state);
+      const finalStatus=providerStatus(verified.status||verified.payment_status||verified.state||eventStatus||eventType);
       if(finalStatus==="failed") await env.DB.prepare("UPDATE deposit_requests SET provider_status='failed',status='rejected',updated_at=? WHERE id=? AND status='pending'").bind(now,deposit.id).run();
     }else if(withdrawal){
       const verified=await verifyObpayPayoutTransaction(env,reference,withdrawal);
-      const finalStatus=providerStatus(verified.status||verified.payment_status||verified.state);
-      if(finalStatus==="success"){await settleWithdrawal(env,withdrawal);await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,status='completed',provider_status='successful',updated_at=? WHERE id=? AND status='approved'").bind(verified.__verifiedTransactionId,now,withdrawal.id).run();}
-      else if(finalStatus==="failed") await releaseWithdrawal(env,withdrawal,"ObPay payout failed");
+      const finalStatus=providerStatus(verified.status||verified.payment_status||verified.state||eventStatus||eventType);
+      if(finalStatus==="success"){
+        await settleWithdrawal(env,withdrawal);
+        await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',updated_at=? WHERE id=? AND status IN ('approved','pending')").bind(verified.__verifiedTransactionId,reference,now,withdrawal.id).run();
+      }else if(finalStatus==="failed") await releaseWithdrawal(env,withdrawal,"ObPay payout failed");
     }
     await env.DB.prepare("UPDATE provider_webhook_events SET processed_at=? WHERE provider='obpay' AND provider_event_id=?").bind(new Date().toISOString(),eventId).run();
     return json({ok:true});
@@ -476,25 +481,25 @@ async function reconcilePendingObpay(env) {
 
 
 async function verifyObpayPayoutTransaction(env, reference, withdrawal) {
-  const data=await obpay(env,"/transactions/"+encodeURIComponent(reference));
-  const actualReference=String(data.reference||data.provider_reference||data.transaction_reference||"");
-  const rawAmount=data.amount??data.amount_minor??data.transaction_amount;
-  const currency=String(data.currency||"").toUpperCase();
-  const transactionId=String(data.transaction_id||data.transactionId||data.provider_transaction_id||data.id||"");
+  const response=await obpay(env,"/transactions/"+encodeURIComponent(reference));
+  const data=response.transaction||response.payout||response.payment||response;
+  const actualReference=String(data.reference||data.provider_reference||data.transaction_reference||data.merchant_reference||data.merchantReference||data.order_reference||"");
+  const rawAmount=data.recipient_gets??data.recipient_amount??data.payout_amount??data.net_amount??data.amount_minor??data.amount??data.transaction_amount;
+  const currency=String(data.currency||data.currency_code||"").toUpperCase();
+  const transactionId=String(data.transaction_id||data.transactionId||data.provider_transaction_id||data.providerTransactionId||data.oboTransactionId||data.id||"");
   const expectedAmount=Number(withdrawal.payout_amount_minor??(Number(withdrawal.amount_minor)-Number(withdrawal.tax_amount_minor||0)));
   if(actualReference!==reference||rawAmount===undefined||!Number.isSafeInteger(Number(rawAmount))||Number(rawAmount)!==expectedAmount||currency!=="UGX"||!transactionId) {
-    throw new Error("ObPay payout verification did not exactly match reference, amount, UGX currency and provider transaction ID; withdrawal remains reserved.");
+    throw new Error("ObPay payout verification did not exactly match merchant reference, recipient amount, UGX currency and provider transaction ID; withdrawal remains reserved.");
   }
-  const rawPhone=data.phone_number||data.phone||data.recipient_phone||data.customer_phone;
+  const rawPhone=data.phone_number||data.phone||data.recipient_phone||data.payee_phone||data.customer_phone||data.msisdn;
   if(rawPhone){
-    const normalizeUgPhone=value=>{let digits=String(value||"").replace(/\D/g,"");if(digits.startsWith("0"))digits="256"+digits.slice(1);return digits;};
+    const normalizeUgPhone=value=>{let digits=String(value||"").replace(/\\D/g,"");if(digits.startsWith("0"))digits="256"+digits.slice(1);return digits;};
     const digits=normalizeUgPhone(rawPhone);
     const expected=normalizeUgPhone(withdrawal.payout_phone_e164);
     if(!expected||digits!==expected)throw new Error("ObPay payout recipient number mismatch; withdrawal remains reserved.");
   }
   return {...data,__verifiedTransactionId:transactionId};
 }
-
 async function settleWithdrawal(env, withdrawal) {
   const gross=Number(withdrawal.amount_minor);
   const tax=Number(withdrawal.tax_amount_minor||0);
