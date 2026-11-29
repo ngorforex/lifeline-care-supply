@@ -1202,6 +1202,21 @@ async function authApi(request, env, url) {
     const deposit=await env.DB.prepare("SELECT id FROM deposit_requests WHERE investor_id=? AND status='completed' LIMIT 1").bind(investor.id).first();
     const active=await env.DB.prepare("SELECT id FROM investments WHERE investor_id=? AND status='active' LIMIT 1").bind(investor.id).first();
     if(!deposit||!active)return json({error:"Withdrawal eligibility requires a successful deposit and at least one active investment."},403);
+    // The first withdrawal is available under the standard eligibility rules.
+    // From the second successful withdrawal onward, require at least one referred
+    // user who has both completed a successful deposit and purchased an investment.
+    const completedWithdrawals=await env.DB.prepare("SELECT COUNT(*) AS total FROM withdrawal_requests WHERE investor_id=? AND status='completed'").bind(investor.id).first();
+    if(Number(completedWithdrawals?.total||0)>=1){
+      const qualifiedReferral=await env.DB.prepare(`
+        SELECT r.referred_user_id
+        FROM referrals r
+        WHERE r.referrer_user_id=?
+          AND EXISTS(SELECT 1 FROM deposit_requests d WHERE d.investor_id=r.referred_user_id AND d.status='completed')
+          AND EXISTS(SELECT 1 FROM investments i WHERE i.investor_id=r.referred_user_id)
+        LIMIT 1
+      `).bind(investor.id).first();
+      if(!qualifiedReferral)return json({error:"Your first withdrawal is available. To make a second withdrawal, invite at least one user with your referral link and ensure they complete a successful deposit and purchase at least one investment package."},403);
+    }
     const balance=await walletBalance(env,investor.id);if(balance<amount)return json({error:"Insufficient available wallet balance."},400);
     const taxBps=Number(await setting(env,"withdrawal_tax_bps","1500"));
     const tax=Math.floor(amount*taxBps/10000),payoutAmount=amount-tax;
