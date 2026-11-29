@@ -1288,7 +1288,19 @@ async function authApi(request, env, url) {
     if(!pkg)return json({error:"This investment package is not currently available."},404);
     if(data.acceptTerms!==true||String(data.termsVersion||"")!==String(pkg.terms_version||""))return json({error:"Review and accept the current package terms before investing."},400);
     const amount=Number(pkg.investment_amount);if(!Number.isSafeInteger(amount)||amount<=0)return json({error:"Package configuration is invalid."},409);
-    const balance=await walletBalance(env,investor.id);if(balance<amount)return json({error:"Insufficient wallet balance. Deposit first."},400);
+    // Investment purchases must be funded by successful deposits only.
+    // Bonuses, check-ins, referral commissions and investment earnings remain
+    // in the general wallet but never increase the deposit-funded purchase limit.
+    const funding=await env.DB.prepare(`
+      SELECT
+        COALESCE((SELECT SUM(amount_minor) FROM deposit_requests WHERE investor_id=? AND status='completed'),0) AS successful_deposits_minor,
+        COALESCE((SELECT SUM(CAST(principal_amount AS INTEGER)) FROM investments WHERE investor_id=?),0) AS invested_minor,
+        COALESCE((SELECT SUM(amount_minor) FROM withdrawal_requests WHERE investor_id=? AND status IN ('pending','approved','completed')),0) AS withdrawn_minor
+    `).bind(investor.id,investor.id,investor.id).first();
+    const depositFundedAvailable=Math.max(0,Number(funding?.successful_deposits_minor||0)-Number(funding?.invested_minor||0)-Number(funding?.withdrawn_minor||0));
+    if(Number(funding?.successful_deposits_minor||0)<=0)return json({error:"You must make at least one successful deposit before purchasing an investment package."},403);
+    if(depositFundedAvailable<amount)return json({error:"Your remaining successful-deposit funds are not enough for this package. Referral commissions, bonuses and daily check-ins cannot be used to purchase investments. Please make a successful deposit."},400);
+    const balance=await walletBalance(env,investor.id);if(balance<amount)return json({error:"Insufficient available wallet balance. Make a successful deposit to invest."},400);
     const id=crypto.randomUUID(),reference="LCSINV"+Date.now().toString(36).toUpperCase()+randomToken(5).replace(/[^A-Z0-9]/gi,"").toUpperCase();
     const now=new Date().toISOString(),started=now,matures=new Date(Date.now()+Number(pkg.duration_days||90)*86400000).toISOString();
     const platform=await ensurePlatformAccount(env,"PLATFORM_INVESTMENT_PRINCIPAL","Investment principal holding");
