@@ -830,7 +830,13 @@ async function authApi(request, env, url) {
     queries.withdrawals = "SELECT w.id,w.reference,w.investor_id,u.phone_e164,w.amount_minor,w.payout_amount_minor,w.tax_amount_minor,w.currency,w.payout_method,w.payout_phone_e164,w.provider_reference,w.provider_status,w.status,w.created_at,w.updated_at FROM withdrawal_requests w JOIN users u ON u.id=w.investor_id ORDER BY w.created_at DESC LIMIT ?";
     queries.all_withdrawals = "SELECT w.id,w.reference,w.investor_id,u.phone_e164,w.amount_minor,w.payout_amount_minor,w.tax_amount_minor,w.currency,w.payout_method,w.payout_phone_e164,w.provider_reference,w.provider_status,w.status,w.created_at,w.updated_at FROM withdrawal_requests w JOIN users u ON u.id=w.investor_id ORDER BY w.created_at DESC LIMIT ?";
     queries.successful_withdrawals = "SELECT w.id,w.reference,w.investor_id,u.phone_e164,w.amount_minor,w.payout_amount_minor,w.tax_amount_minor,w.currency,w.payout_method,w.payout_phone_e164,w.provider_reference,w.provider_status,w.status,w.created_at,w.updated_at FROM withdrawal_requests w JOIN users u ON u.id=w.investor_id WHERE w.status='completed' ORDER BY w.created_at DESC LIMIT ?";
-    queries.active_customers = "SELECT DISTINCT u.id,u.phone_e164,u.status,u.created_at,p.first_name,p.middle_name,p.last_name FROM users u JOIN investor_profiles p ON p.user_id=u.id JOIN investments i ON i.investor_id=u.id WHERE i.status='active' ORDER BY u.created_at DESC LIMIT ?";
+    queries.active_customers = `SELECT DISTINCT u.id,u.phone_e164,u.status,u.created_at,p.first_name,p.middle_name,p.last_name,
+        COALESCE((SELECT SUM(CASE WHEN e.side='credit' THEN e.amount_minor ELSE -e.amount_minor END) FROM ledger_accounts a LEFT JOIN ledger_entries e ON e.account_id=a.id AND e.currency='UGX' WHERE a.owner_user_id=u.id AND a.account_code='WALLET_AVAILABLE' AND a.currency='UGX'),0) AS account_balance_minor,
+        COALESCE((SELECT SUM(rc.amount_minor) FROM referral_commissions rc WHERE rc.referrer_user_id=u.id),0) AS referral_commission_earned_minor,
+        (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id=u.id) AS users_referred,
+        COALESCE((SELECT SUM(w.amount_minor) FROM withdrawal_requests w WHERE w.investor_id=u.id AND w.status='completed' AND date(w.created_at,'+3 hours')=date('now','+3 hours')),0) AS today_withdrawal_minor
+        FROM users u JOIN investor_profiles p ON p.user_id=u.id JOIN investments i ON i.investor_id=u.id
+        WHERE i.status='active' ORDER BY u.created_at DESC LIMIT ?`;
 
     if (!queries[section]) return json({ error: "Unknown data section." }, 400);
     const result = await env.DB.prepare(queries[section]).bind(pageLimit).all();
