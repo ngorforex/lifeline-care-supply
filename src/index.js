@@ -715,6 +715,69 @@ async function authApi(request, env, url) {
     return json({ok:true,...result});
   }
 
+  if (request.method === "POST" && url.pathname === "/api/admin/obpay/collect") {
+    const admin=await currentAdmin(request,env);
+    if(!admin)return json({error:"Authentication required."},401);
+    if(!["super_admin","finance_admin"].includes(admin.role))return json({error:"Your administrator role cannot fund the merchant wallet."},403);
+    let data;try{data=await request.json();}catch{return json({error:"Invalid request."},400);}
+    const amount=Number(data.amount),phone=normalizeUgandaPhone(data.phone);
+    if(!Number.isSafeInteger(amount)||amount<1000||amount>100000000||!phone)return json({error:"Enter a valid Uganda mobile-money number and an amount between UGX 1,000 and UGX 100,000,000."},400);
+    const reference="LCSADMDEP"+Date.now().toString(36).toUpperCase()+randomToken(6).replace(/[^A-Z0-9]/gi,"").toUpperCase();
+    const now=new Date().toISOString(),id=crypto.randomUUID();
+    await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'obpay.admin_collection_started','payment_provider',?,?,?)")
+      .bind(id,admin.id,reference,JSON.stringify({amountUGX:amount,phone,reference,status:"initiating"}),now).run();
+    try{
+      const result=await obpay(env,"/collect","POST",{amount,phone_number:phone,customer_name:"Lifeline Care Supply Admin",reference,currency:"UGX",callback_url:"https://lifelinesupply.xyz/obpay/webhook",metadata:{purpose:"admin_merchant_wallet_funding",admin_id:admin.id,reference}},true);
+      const status=providerStatus(result.status||result.payment_status||result.state);
+      await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'obpay.admin_collection_result','payment_provider',?,?,?)")
+        .bind(crypto.randomUUID(),admin.id,reference,JSON.stringify({amountUGX:amount,phone,reference,status:status==="success"?"verification_required":status==="failed"?"failed":"pending",providerReference:String(result.reference||reference),promptSent:result.prompt_sent===true,checkoutUrl:typeof result.checkout_url==="string"?result.checkout_url:null}),new Date().toISOString()).run();
+      return json({ok:true,reference,status:status==="success"?"verification_required":status==="failed"?"failed":"pending",promptSent:result.prompt_sent===true,checkoutUrl:typeof result.checkout_url==="string"?result.checkout_url:null,message:typeof result.message==="string"?result.message:"Check your phone for the mobile-money prompt."},201);
+    }catch(error){
+      console.error("Admin ObPay collection failed:",String(error).slice(0,180));
+      await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'obpay.admin_collection_error','payment_provider',?,?,?)")
+        .bind(crypto.randomUUID(),admin.id,reference,JSON.stringify({amountUGX:amount,phone,reference,status:"uncertain_or_failed",message:"Provider did not confirm initiation; check ObPay before retrying."}),new Date().toISOString()).run();
+      return json({error:"ObPay did not confirm the collection. Check the merchant account and audit record before retrying; do not submit a duplicate.",reference},502);
+    }
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/admin/obpay/payout") {
+    const admin=await currentAdmin(request,env);
+    if(!admin)return json({error:"Authentication required."},401);
+    if(!["super_admin","finance_admin"].includes(admin.role))return json({error:"Your administrator role cannot issue merchant payouts."},403);
+    if(!OBPAY_PAYOUTS_ENABLED||OBPAY_PAYOUT_FEE_MODE!=="account")return json({error:"Merchant payouts are not enabled in the confirmed account-fee mode."},503);
+    let data;try{data=await request.json();}catch{return json({error:"Invalid request."},400);}
+    const amount=Number(data.amount),phone=normalizeUgandaPhone(data.phone),confirmation=data.confirm===true;
+    if(!confirmation)return json({error:"Explicit payout confirmation is required."},400);
+    if(!Number.isSafeInteger(amount)||amount<1000||amount>100000000||!phone)return json({error:"Enter a valid recipient number and payout amount."},400);
+    const payoutPhone=phone.startsWith("+256")?"0"+phone.slice(4):phone;
+    let verified;
+    try{verified=await obpay(env,"/verify-name","POST",{phone_number:payoutPhone,currency:"UGX",country:"UG"});}
+    catch(error){console.warn("Admin ObPay beneficiary verification failed:",String(error).slice(0,160));return json({error:"ObPay could not verify this recipient. No payout was submitted."},503);}
+    const verifiedName=String(verified.customer_name||verified.account_name||"").trim();
+    if(verified.name_found!==true||!verifiedName)return json({error:"ObPay did not return a verified account name. No payout was submitted."},422);
+    const reference="LCSADMPAY"+Date.now().toString(36).toUpperCase()+randomToken(6).replace(/[^A-Z0-9]/gi,"").toUpperCase();
+    const now=new Date().toISOString();
+    await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'obpay.admin_payout_started','payment_provider',?,?,?)")
+      .bind(crypto.randomUUID(),admin.id,reference,JSON.stringify({amountUGX:amount,recipientPhone:phone,verifiedName,reference,status:"submitting",feeMode:"account"}),now).run();
+    try{
+      const result=await obpay(env,"/payouts","POST",{amount,currency:"UGX",phone_number:payoutPhone,customer_name:verifiedName,reference,callback_url:"https://lifelinesupply.xyz/obpay/webhook",description:"Lifeline Care Supply admin merchant payout",metadata:{purpose:"admin_merchant_payout",admin_id:admin.id,reference}},true);
+      const providerReference=String(result.reference||"");
+      if(result.duplicate!==true&&providerReference!==reference)throw new Error("Provider payout reference mismatch; check ObPay before retrying.");
+      const fee=Number(result.fee),recipientGets=Number(result.recipient_gets),totalDebit=Number(result.total_debit);
+      const feeConfirmed=String(result.fee_mode||"").toLowerCase()==="account"&&Number.isFinite(fee)&&fee>=0&&recipientGets===amount&&totalDebit===amount+fee;
+      const state=providerStatus(result.status||result.payment_status||result.state);
+      const record={amountUGX:amount,recipientPhone:phone,verifiedName,reference,providerReference:providerReference||reference,status:result.duplicate===true?"duplicate_pending":state==="success"?"successful":state==="failed"?"failed":"pending",feeUGX:feeConfirmed?fee:null,totalDebitUGX:feeConfirmed?totalDebit:null,recipientGetsUGX:feeConfirmed?recipientGets:null,feeMode:result.fee_mode||null,feeConfirmed,providerTransactionId:String(result.transaction_id||result.id||"")||null};
+      await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'obpay.admin_payout_result','payment_provider',?,?,?)")
+        .bind(crypto.randomUUID(),admin.id,reference,JSON.stringify(record),new Date().toISOString()).run();
+      return json({ok:true,...record,message:result.duplicate===true?"ObPay reports this reference already exists. Check transaction status before any further action.":state==="success"?"ObPay reports the payout as successful.":state==="failed"?"ObPay reports the payout failed.":"Payout submitted; confirm its final status in ObPay before treating it as complete."},201);
+    }catch(error){
+      console.error("Admin ObPay payout outcome uncertain:",String(error).slice(0,180));
+      await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'obpay.admin_payout_uncertain','payment_provider',?,?,?)")
+        .bind(crypto.randomUUID(),admin.id,reference,JSON.stringify({amountUGX:amount,recipientPhone:phone,verifiedName,reference,status:"uncertain",message:"Do not retry until the reference is checked in ObPay."}),new Date().toISOString()).run();
+      return json({error:"ObPay did not return a definitive payout result. Check this reference in the merchant account before retrying.",reference},502);
+    }
+  }
+
   if (request.method === "POST" && url.pathname === "/api/admin/obpay/reconcile") {
     const admin=await currentAdmin(request,env);
     if(!admin)return json({error:"Authentication required."},401);
