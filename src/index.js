@@ -1264,7 +1264,8 @@ async function authApi(request, env, url) {
     }
     const deposit=await env.DB.prepare("SELECT id FROM deposit_requests WHERE investor_id=? AND status='completed' LIMIT 1").bind(investor.id).first();
     const active=await env.DB.prepare("SELECT id FROM investments WHERE investor_id=? AND status='active' LIMIT 1").bind(investor.id).first();
-    if(!deposit||!active)return json({error:"Withdrawal eligibility requires a successful deposit and at least one active investment."},403);
+    const manualEligibility=await env.DB.prepare("SELECT 1 AS allowed FROM withdrawal_eligibility_exceptions WHERE user_id=? AND is_active=1 LIMIT 1").bind(investor.id).first();
+    if((!deposit||!active)&&!manualEligibility)return json({error:"Withdrawal eligibility requires a successful deposit and at least one active investment."},403);
     // The first withdrawal is available under the standard eligibility rules.
     // Before the second withdrawal, require at least two qualified referrals.
     // Before the third and every later withdrawal, require at least one.
