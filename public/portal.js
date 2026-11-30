@@ -361,6 +361,45 @@ if(isAdmin){
     runEarnings.addEventListener("click",async()=>{runEarnings.disabled=true;try{const response=await fetch("/api/admin/earnings/run",{method:"POST",credentials:"same-origin"});const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||"Earnings posting failed.");adminError("Daily earnings run completed for "+result.earningDate+" (EAT). New credits posted: "+(result.posted||0)+".");loadAdminSection("overview");}catch(error){adminError(error.message);}finally{runEarnings.disabled=false;}});
     tools.append(check,runEarnings);overview.prepend(tools);
    }
+    const merchantDialog=document.createElement("dialog");merchantDialog.className="payment-dialog obpay-admin-dialog";
+    merchantDialog.innerHTML='<form class="payment-dialog-form"><button type="button" class="dialog-close" aria-label="Close">×</button><span class="kicker">OBPAY MERCHANT CONTROL</span><h2 data-merchant-title>Deposit funds</h2><p data-merchant-description>Request a mobile-money collection into your ObPay merchant wallet.</p><label for="merchant-amount">Amount (UGX)</label><input id="merchant-amount" name="amount" type="number" min="1000" max="100000000" step="1" required inputmode="numeric"><label for="merchant-phone">MTN or Airtel number</label><input id="merchant-phone" name="phone" type="tel" required pattern="(?:07[0-9]{8}|\\+2567[0-9]{8})" placeholder="07XXXXXXXX or +2567XXXXXXXX"><p class="obpay-admin-warning" data-merchant-warning hidden></p><label class="obpay-admin-confirm" data-merchant-confirm-wrap hidden><input type="checkbox" name="confirm"> I have reviewed the recipient, amount and merchant-funded payout fees, and authorize this payout.</label><button class="primary-button" type="submit" data-merchant-submit>Continue</button><p class="payment-result" role="status" data-merchant-result></p></form>';
+    document.body.append(merchantDialog);
+    const merchantForm=merchantDialog.querySelector("form"),merchantResult=merchantDialog.querySelector("[data-merchant-result]");
+    const closeMerchant=()=>{if(merchantDialog.open)merchantDialog.close();};
+    merchantDialog.querySelector(".dialog-close").addEventListener("click",closeMerchant);
+    merchantDialog.addEventListener("click",event=>{if(event.target===merchantDialog)closeMerchant();});
+    const merchantMode={value:"collect"};
+    const openMerchant=mode=>{
+     merchantMode.value=mode;merchantForm.reset();merchantResult.textContent="";
+     merchantDialog.querySelector("[data-merchant-title]").textContent=mode==="collect"?"Deposit to ObPay":"Withdraw from ObPay";
+     merchantDialog.querySelector("[data-merchant-description]").textContent=mode==="collect"?"Initiate a mobile-money payment from your MTN or Airtel number into your ObPay merchant wallet.":"Send funds from your ObPay merchant wallet to a verified MTN or Airtel recipient. ObPay account fees are charged to your merchant wallet.";
+     merchantDialog.querySelector("[data-merchant-warning]").hidden=true;
+     merchantDialog.querySelector("[data-merchant-confirm-wrap]").hidden=mode!=="payout";
+     merchantDialog.querySelector('[name="confirm"]').required=mode==="payout";
+     merchantDialog.querySelector("#merchant-phone").value="";
+     merchantDialog.querySelector("#merchant-amount").value="";
+     merchantDialog.querySelector("[data-merchant-submit]").textContent=mode==="collect"?"Request payment":"Verify and pay";
+     merchantDialog.showModal();
+    };
+    document.querySelectorAll("[data-obpay-action]").forEach(button=>button.addEventListener("click",()=>openMerchant(button.dataset.obpayAction)));
+    merchantForm.addEventListener("submit",async event=>{
+     event.preventDefault();
+     const submit=merchantDialog.querySelector("[data-merchant-submit]"),amount=Number(merchantForm.elements.amount.value),phone=merchantForm.elements.phone.value.trim(),mode=merchantMode.value;
+     submit.disabled=true;submit.textContent=mode==="collect"?"Contacting ObPay…":"Verifying and submitting…";merchantResult.textContent="";
+     try{
+      const response=await fetch("/api/admin/obpay/"+(mode==="collect"?"collect":"payout"),{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","Accept":"application/json"},body:JSON.stringify({amount,phone,confirm:mode==="payout"&&merchantForm.elements.confirm.checked})});
+      const data=await response.json().catch(()=>({error:"ObPay returned an unreadable response."}));
+      if(!response.ok)throw new Error((data.error||"The request failed.")+(data.reference?" Reference: "+data.reference:""));
+      if(mode==="collect"){
+       merchantResult.textContent=(data.promptSent?"ObPay sent a payment prompt to "+phone+". Approve it on your phone. ":"ObPay collection created; prompt delivery is not confirmed. ")+ "Reference: "+data.reference+". Merchant wallet balance updates only after provider confirmation.";
+       if(data.checkoutUrl){const url=new URL(data.checkoutUrl);if(url.protocol==="https:"){const link=document.createElement("a");link.href=url.href;link.target="_blank";link.rel="noopener noreferrer";link.textContent="Open secure checkout";merchantResult.append(" ",link);}}
+      }else{
+       merchantResult.textContent="Verified recipient: "+data.verifiedName+". "+(data.feeConfirmed?"Recipient receives "+adminMoney(data.recipientGetsUGX,"UGX")+"; ObPay fee "+adminMoney(data.feeUGX,"UGX")+"; total merchant debit "+adminMoney(data.totalDebitUGX,"UGX")+". ":"Provider fee details were not confirmed in the response. ")+(data.status==="successful"?"Provider reports successful.":data.status==="failed"?"Provider reports failed.":"Payout is pending/uncertain; check reference before retrying. ")+"Reference: "+data.reference+".";
+      }
+      submit.textContent="Request recorded";
+      const refresh=document.querySelector("[data-obpay-refresh]");refresh?.click();
+     }catch(error){merchantResult.textContent=error.message||"ObPay request failed.";submit.disabled=false;submit.textContent=mode==="collect"?"Request payment":"Verify and pay";}
+    });
    const balanceCard=document.querySelector("[data-obpay-balance-card]");
    if(balanceCard){
     const balanceValue=balanceCard.querySelector("[data-obpay-balance]");
