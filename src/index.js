@@ -1262,28 +1262,34 @@ async function authApi(request, env, url) {
     if(normalizeRecipientName(recipientName)!==normalizeRecipientName(verifiedName)) {
       return json({error:"The name does not match the name registered to this mobile-money number. Verified name: "+verifiedName},422);
     }
-    const deposit=await env.DB.prepare("SELECT id FROM deposit_requests WHERE investor_id=? AND status='completed' LIMIT 1").bind(investor.id).first();
-    const active=await env.DB.prepare("SELECT id FROM investments WHERE investor_id=? AND status='active' LIMIT 1").bind(investor.id).first();
-    if(!deposit||!active)return json({error:"Withdrawal eligibility requires a successful deposit and at least one active investment."},403);
-    // The first withdrawal is available under the standard eligibility rules.
-    // Before the second withdrawal, require at least two qualified referrals.
-    // Before the third and every later withdrawal, require at least one.
-    const completedWithdrawals=await env.DB.prepare("SELECT COUNT(*) AS total FROM withdrawal_requests WHERE investor_id=? AND status='completed'").bind(investor.id).first();
-    const completedWithdrawalCount=Number(completedWithdrawals?.total||0);
-    if(completedWithdrawalCount>=1){
-      const requiredQualifiedReferrals=completedWithdrawalCount===1?2:1;
-      const qualifiedReferralCount=await env.DB.prepare(`
-        SELECT COUNT(DISTINCT r.referred_user_id) AS total
-        FROM referrals r
-        WHERE r.referrer_user_id=?
-          AND EXISTS(SELECT 1 FROM deposit_requests d WHERE d.investor_id=r.referred_user_id AND d.status='completed')
-          AND EXISTS(SELECT 1 FROM investments i WHERE i.investor_id=r.referred_user_id)
-      `).bind(investor.id).first();
-      if(Number(qualifiedReferralCount?.total||0)<requiredQualifiedReferrals){
-        const requirement=completedWithdrawalCount===1
-          ?"To make your second withdrawal, invite at least two users with your referral link. Each must complete a successful deposit and purchase at least one investment package."
-          :"To make this withdrawal, ensure at least one user invited with your referral link has completed a successful deposit and purchased at least one investment package.";
-        return json({error:requirement},403);
+    // A narrowly scoped, admin-authorized exception may waive investment and referral
+    // qualification for this account only. Balance, minimum, tax, recipient verification,
+    // ledger reservation and provider settlement checks remain mandatory.
+    const eligibilityException=await env.DB.prepare("SELECT user_id FROM withdrawal_eligibility_exceptions WHERE user_id=? AND is_active=1 LIMIT 1").bind(investor.id).first();
+    if(!eligibilityException){
+      const deposit=await env.DB.prepare("SELECT id FROM deposit_requests WHERE investor_id=? AND status='completed' LIMIT 1").bind(investor.id).first();
+      const active=await env.DB.prepare("SELECT id FROM investments WHERE investor_id=? AND status='active' LIMIT 1").bind(investor.id).first();
+      if(!deposit||!active)return json({error:"Withdrawal eligibility requires a successful deposit and at least one active investment."},403);
+      // The first withdrawal is available under the standard eligibility rules.
+      // Before the second withdrawal, require at least two qualified referrals.
+      // Before the third and every later withdrawal, require at least one.
+      const completedWithdrawals=await env.DB.prepare("SELECT COUNT(*) AS total FROM withdrawal_requests WHERE investor_id=? AND status='completed'").bind(investor.id).first();
+      const completedWithdrawalCount=Number(completedWithdrawals?.total||0);
+      if(completedWithdrawalCount>=1){
+        const requiredQualifiedReferrals=completedWithdrawalCount===1?2:1;
+        const qualifiedReferralCount=await env.DB.prepare(`
+          SELECT COUNT(DISTINCT r.referred_user_id) AS total
+          FROM referrals r
+          WHERE r.referrer_user_id=?
+            AND EXISTS(SELECT 1 FROM deposit_requests d WHERE d.investor_id=r.referred_user_id AND d.status='completed')
+            AND EXISTS(SELECT 1 FROM investments i WHERE i.investor_id=r.referred_user_id)
+        `).bind(investor.id).first();
+        if(Number(qualifiedReferralCount?.total||0)<requiredQualifiedReferrals){
+          const requirement=completedWithdrawalCount===1
+            ?"To make your second withdrawal, invite at least two users with your referral link. Each must complete a successful deposit and purchase at least one investment package."
+            :"To make this withdrawal, ensure at least one user invited with your referral link has completed a successful deposit and purchased at least one investment package.";
+          return json({error:requirement},403);
+        }
       }
     }
     const balance=await walletBalance(env,investor.id);if(balance<amount)return json({error:"Insufficient available wallet balance."},400);
