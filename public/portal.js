@@ -361,6 +361,32 @@ if(isAdmin){
     runEarnings.addEventListener("click",async()=>{runEarnings.disabled=true;try{const response=await fetch("/api/admin/earnings/run",{method:"POST",credentials:"same-origin"});const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||"Earnings posting failed.");adminError("Daily earnings run completed for "+result.earningDate+" (EAT). New credits posted: "+(result.posted||0)+".");loadAdminSection("overview");}catch(error){adminError(error.message);}finally{runEarnings.disabled=false;}});
     tools.append(check,runEarnings);overview.prepend(tools);
    }
+   const balanceCard=document.querySelector("[data-obpay-balance-card]");
+   if(balanceCard){
+    const balanceValue=balanceCard.querySelector("[data-obpay-balance]");
+    const pendingValue=balanceCard.querySelector("[data-obpay-pending]");
+    const updatedValue=balanceCard.querySelector("[data-obpay-balance-updated]");
+    const refresh=balanceCard.querySelector("[data-obpay-refresh]");
+    const refreshBalance=async()=>{
+     if(refresh){refresh.disabled=true;refresh.textContent="Refreshing…";}
+     try{
+      const response=await fetch("/api/admin/obpay/status",{credentials:"same-origin",cache:"no-store",headers:{"Accept":"application/json"}});
+      const status=await response.json().catch(()=>({}));
+      if(!response.ok||!status.balance||status.balance.available===null||status.balance.available===undefined)throw new Error(status.error||"ObPay balance is currently unavailable.");
+      balanceValue.textContent=adminMoney(status.balance.available,"UGX");
+      pendingValue.textContent=status.balance.pending===null||status.balance.pending===undefined?"Not reported":adminMoney(status.balance.pending,"UGX");
+      updatedValue.textContent="Updated "+new Intl.DateTimeFormat("en-UG",{timeZone:"Africa/Kampala",hour:"2-digit",minute:"2-digit",day:"2-digit",month:"short"}).format(new Date())+" EAT";
+      balanceCard.dataset.balanceState="available";
+     }catch(error){
+      balanceValue.textContent="Balance unavailable";
+      pendingValue.textContent="—";
+      updatedValue.textContent=error.message||"Could not connect to ObPay";
+      balanceCard.dataset.balanceState="unavailable";
+     }finally{if(refresh){refresh.disabled=false;refresh.textContent="Refresh balance";}}
+    };
+    refresh?.addEventListener("click",refreshBalance);
+    refreshBalance();
+   }
    const initial=location.hash.slice(1);loadAdminSection(initial&&document.getElementById("panel-"+initial)?initial:"overview");
    document.querySelectorAll("[data-tab]").forEach(link=>link.addEventListener("click",event=>{
     const tab=link.dataset.tab;if(!document.getElementById("panel-"+tab))return;
