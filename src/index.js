@@ -402,11 +402,13 @@ async function handleObpayWebhook(request, env) {
     }else if(withdrawal){
       const verified=await verifyObpayPayoutTransaction(env,reference,withdrawal);
       const verifiedStatus=providerStatus(verified.status||verified.payment_status||verified.state);
-      const finalStatus=verifiedStatus==="pending"?eventStatus:verifiedStatus;
-      if(finalStatus==="success"){
+      // A webhook's claimed status cannot override an authoritative pending lookup.
+      // Return 503 so the provider can retry this event after settlement is final.
+      if(verifiedStatus==="pending") return json({error:"ObPay payout is not yet confirmed; retry webhook after final settlement."},503);
+      if(verifiedStatus==="success"){
         await settleWithdrawal(env,withdrawal);
         await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',updated_at=? WHERE id=? AND status IN ('approved','pending')").bind(verified.__verifiedTransactionId,reference,now,withdrawal.id).run();
-      }else if(finalStatus==="failed") await releaseWithdrawal(env,withdrawal,"ObPay payout failed");
+      }else if(verifiedStatus==="failed") await releaseWithdrawal(env,withdrawal,"ObPay payout failed");
     }
     await env.DB.prepare("UPDATE provider_webhook_events SET processed_at=? WHERE provider='obpay' AND provider_event_id=?").bind(new Date().toISOString(),eventId).run();
     return json({ok:true});
@@ -1342,28 +1344,32 @@ async function authApi(request, env, url) {
       const recipientGets=Number(provider.recipient_gets);
       const totalDebit=Number(provider.total_debit);
       const feeMode=String(provider.fee_mode||"");
-      if(provider.duplicate===true){
-        // An accepted duplicate is a lookup result, not a second payout.
-        // Keep the reserved withdrawal in processing until its original reference is reconciled.
+      // Persist the merchant reference immediately after ObPay accepts the request.
+      // Missing fee metadata must never leave an accepted payout invisible as "submitting".
+      const responseHasFeeData=provider.fee!==undefined&&provider.recipient_gets!==undefined&&provider.total_debit!==undefined;
+      const feeDataValid=responseHasFeeData&&feeMode.toLowerCase()==="account"&&Number.isFinite(providerFee)&&providerFee>=0&&Number.isFinite(recipientGets)&&recipientGets===payoutAmount&&Number.isFinite(totalDebit)&&totalDebit===payoutAmount+providerFee;
+      await env.DB.prepare("UPDATE withdrawal_requests SET provider_reference=?,payout_details_private=?,provider_transaction_id=?,provider_status=?,updated_at=? WHERE id=? AND status='approved'")
+        .bind(providerReference,JSON.stringify({recipientName,phone:payoutPhone,currency:"UGX",providerFee:Number.isFinite(providerFee)?providerFee:null,totalDebit:Number.isFinite(totalDebit)?totalDebit:null,recipientGets:Number.isFinite(recipientGets)?recipientGets:null,feeMode,feeDataValid}),String(provider.transaction_id||provider.id||providerReference),providerState==="failed"?"failed":"pending",new Date().toISOString(),id).run();
+      if(providerState==="failed"){
+        const row=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE id=?").bind(id).first();
+        await releaseWithdrawal(env,row,"ObPay rejected the automatic payout");
+        return json({error:"ObPay confirmed the payout failed. Reserved wallet funds have been released.",reference},502);
       }
-      if(feeMode.toLowerCase()!=="account"||provider.fee===undefined||provider.recipient_gets===undefined||provider.total_debit===undefined||!Number.isFinite(providerFee)||providerFee<0||!Number.isFinite(recipientGets)||recipientGets!==payoutAmount||!Number.isFinite(totalDebit)||totalDebit!==payoutAmount+providerFee){
-        throw new Error("ObPay payout response did not confirm the requested recipient amount and total debit.");
+      // An accepted payout stays in processing until the transaction lookup confirms success.
+      // Incomplete fee metadata is flagged for reconciliation, not treated as a failed payout.
+      if(!feeDataValid){
+        await env.DB.prepare("UPDATE withdrawal_requests SET review_note='ObPay accepted payout; fee/debit response metadata requires reconciliation.',updated_at=? WHERE id=?").bind(new Date().toISOString(),id).run();
+        return json({ok:true,reference,status:"processing",message:"ObPay accepted the payout. It remains processing while the provider transaction is verified."},202);
       }
-      await env.DB.prepare("UPDATE withdrawal_requests SET payout_details_private=?,provider_transaction_id=?,provider_status=?,updated_at=? WHERE id=? AND status='approved'")
-        .bind(JSON.stringify({recipientName,phone:payoutPhone,currency:"UGX",providerFee,totalDebit,recipientGets,feeMode}),String(provider.transaction_id||provider.id||providerReference),providerState==="success"?"successful":providerState==="failed"?"failed":"pending",new Date().toISOString(),id).run();
-      await env.DB.prepare("UPDATE withdrawal_requests SET provider_status=?,updated_at=? WHERE id=? AND status='approved'")
-        .bind(providerState==="success"?"successful":providerState==="failed"?"failed":"pending",new Date().toISOString(),id).run();
       if(providerState==="success"){
         const row=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE id=?").bind(id).first();
         const verified=await verifyObpayPayoutTransaction(env,providerReference,row);
         if(providerStatus(verified.status||verified.payment_status||verified.state)==="success"){
           await settleWithdrawal(env,row);
-          await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,status='completed',provider_status='successful',updated_at=? WHERE id=?").bind(verified.__verifiedTransactionId,new Date().toISOString(),id).run();
+          await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',updated_at=? WHERE id=?").bind(verified.__verifiedTransactionId,providerReference,new Date().toISOString(),id).run();
+        }else{
+          return json({ok:true,reference,status:"processing",message:"ObPay has not yet confirmed final payout settlement."},202);
         }
-      }else if(providerState==="failed"){
-        const row=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE id=?").bind(id).first();
-        await releaseWithdrawal(env,row,"ObPay rejected the automatic payout");
-        return json({error:"ObPay could not process the payout. The reserved wallet amount has been released.",reference},502);
       }
       return json({ok:true,reference,status:providerState==="success"?"completed":"processing",grossAmount:amount,taxAmount:tax,payoutAmount,message:providerState==="success"?"Payout completed.":"Payout submitted to ObPay and is being processed."},201);
     }catch(error){
