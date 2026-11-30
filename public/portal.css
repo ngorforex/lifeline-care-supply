@@ -3399,3 +3399,26 @@ body[data-portal="admin"] .referral-disclaimer{line-height:1.65;color:#526B9D;ba
 .admin-table-search input{display:block;width:min(100%,440px);min-height:44px;padding:11px 14px;border:1px solid rgba(96,165,250,.28);border-radius:13px;background:rgba(255,255,255,.72);color:#17324d;font:inherit;outline:none;box-shadow:inset 0 1px 2px rgba(15,23,42,.04)}
 .admin-table-search input:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.13)}
 .admin-search-count{color:var(--muted,#64748b);font-size:12px;white-space:nowrap}
+
+
+/* Prominent live ObPay merchant wallet card on admin overview */
+body[data-portal="admin"] .obpay-balance-card{position:relative;overflow:hidden;margin:0 0 20px;padding:clamp(20px,3vw,30px);border:1px solid rgba(147,197,253,.35);border-radius:24px;background:radial-gradient(circle at 90% 0%,rgba(96,165,250,.34),transparent 38%),linear-gradient(130deg,#102b5b 0%,#174a91 55%,#2563eb 100%);color:#fff;box-shadow:0 18px 42px rgba(30,64,175,.18)}
+body[data-portal="admin"] .obpay-balance-top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+body[data-portal="admin"] .obpay-balance-kicker{font-size:11px;letter-spacing:.14em;font-weight:850;color:#bfdbfe}
+body[data-portal="admin"] .obpay-balance-top h2{margin:7px 0 4px;color:#fff;font-size:clamp(20px,3vw,26px);font-weight:850}
+body[data-portal="admin"] .obpay-balance-top p{margin:0;color:#dbeafe;font-size:13px}
+body[data-portal="admin"] .obpay-live-indicator{display:inline-flex;align-items:center;gap:7px;padding:7px 11px;border:1px solid rgba(187,247,208,.35);border-radius:999px;background:rgba(22,163,74,.18);font-size:10px;font-weight:900;letter-spacing:.1em}
+body[data-portal="admin"] .obpay-live-indicator i{width:7px;height:7px;border-radius:50%;background:#86efac;box-shadow:0 0 12px #86efac}
+body[data-portal="admin"] .obpay-balance-amount{display:block;margin:22px 0 10px;color:#fff;font-size:clamp(34px,6vw,48px);font-weight:900;letter-spacing:-.045em;line-height:1.1;overflow-wrap:anywhere}
+body[data-portal="admin"] .obpay-balance-meta{display:flex;gap:10px 22px;flex-wrap:wrap;color:#dbeafe;font-size:12px}
+body[data-portal="admin"] .obpay-balance-meta b{color:#fff}
+body[data-portal="admin"] .obpay-balance-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:22px}
+body[data-portal="admin"] .obpay-action,body[data-portal="admin"] .obpay-refresh{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:44px;padding:11px 17px;border-radius:13px;font:inherit;font-size:13px;font-weight:850;text-decoration:none;cursor:pointer}
+body[data-portal="admin"] .obpay-deposit{background:#fff;color:#174a91}
+body[data-portal="admin"] .obpay-withdraw{background:#16a34a;color:#fff;border:1px solid rgba(255,255,255,.22)}
+body[data-portal="admin"] .obpay-refresh{background:rgba(255,255,255,.12);color:#fff;border:1px solid rgba(219,234,254,.35)}
+body[data-portal="admin"] .obpay-action:hover,body[data-portal="admin"] .obpay-refresh:hover{filter:brightness(1.06)}
+body[data-portal="admin"] .obpay-action:focus-visible,body[data-portal="admin"] .obpay-refresh:focus-visible{outline:3px solid #bfdbfe;outline-offset:3px}
+body[data-portal="admin"] .obpay-balance-note{display:block;margin-top:14px;color:#dbeafe;font-size:11px;line-height:1.5}
+body[data-portal="admin"] .obpay-balance-card[data-balance-state="unavailable"] .obpay-balance-amount{font-size:25px;color:#fde68a}
+@media(max-width:560px){body[data-portal="admin"] .obpay-balance-actions>*{flex:1 1 100%}}
