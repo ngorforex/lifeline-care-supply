@@ -3392,3 +3392,10 @@ body[data-portal="admin"] .side-nav a{scroll-snap-align:start;flex:0 0 auto;-web
 body[data-portal="admin"] .side-nav a:focus-visible{outline:3px solid rgba(37,99,235,.28);outline-offset:2px}
 body[data-portal="admin"] .content,body[data-portal="admin"] .tab-panel{min-width:0}
 body[data-portal="admin"] .referral-disclaimer{line-height:1.65;color:#526B9D;background:#fff;border:1px solid #DBEAFE;border-radius:13px;padding:14px 16px}
+
+
+/* Admin directory search */
+.admin-table-search{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0 14px;flex-wrap:wrap}
+.admin-table-search input{display:block;width:min(100%,440px);min-height:44px;padding:11px 14px;border:1px solid rgba(96,165,250,.28);border-radius:13px;background:rgba(255,255,255,.72);color:#17324d;font:inherit;outline:none;box-shadow:inset 0 1px 2px rgba(15,23,42,.04)}
+.admin-table-search input:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.13)}
+.admin-search-count{color:var(--muted,#64748b);font-size:12px;white-space:nowrap}
