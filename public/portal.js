@@ -249,6 +249,7 @@ if(isAdmin){
   const ratesNode=document.querySelector("[data-referral-rates]");if(ratesNode)ratesNode.textContent=rateText;
   const pill=document.querySelector("#panel-referrals .panel-head .subtle-tag");if(pill)pill.textContent="Live database data";
  };
+ const adminSearchState=new Map();
  const renderAdminTable=(tab,records)=>{
   const panel=document.getElementById("panel-"+tab);if(!panel)return;
   let table=panel.querySelector("table");
@@ -261,24 +262,39 @@ if(isAdmin){
   let tbody=table.querySelector("tbody");if(!tbody){tbody=document.createElement("tbody");table.append(tbody);}
   const columnKey=tab.replaceAll("-","_");
   const defs=columns[tab]||columns[columnKey]||[];
-  const hasActions=["withdrawals","all_withdrawals","packages"].includes(columnKey);const headRow=document.createElement("tr");defs.forEach(([label])=>{const th=document.createElement("th");th.textContent=label;headRow.append(th);});if(hasActions){const th=document.createElement("th");th.textContent="ACTIONS";headRow.append(th);}thead.replaceChildren(headRow);
-  tbody.replaceChildren();
-  if(!records?.length){const tr=document.createElement("tr"),td=document.createElement("td");td.colSpan=(defs.length||1)+(hasActions?1:0);td.className="empty-cell";td.textContent="No records found.";tr.append(td);tbody.append(tr);return;}
-  for(const item of records){
-   const tr=document.createElement("tr");
-   for(const [label,get] of defs){const td=document.createElement("td");const value=get(item);if(label==="STATUS")td.append(statusBadge(value));else td.textContent=String(value??"—");tr.append(td);}
-   if(hasActions){
-    const td=document.createElement("td");
-    const addAction=(label,url)=>{const b=document.createElement("button");b.type="button";b.className="admin-row-action";b.textContent=label;b.addEventListener("click",async()=>{b.disabled=true;try{const response=await fetch(url,{method:"POST",credentials:"same-origin",headers:{"Accept":"application/json"}});const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||"Action failed.");loadAdminSection(location.hash.slice(1)||"overview");}catch(error){adminError(error.message);}finally{b.disabled=false;}});td.append(b);};
-    if((columnKey==="withdrawals"||columnKey==="all_withdrawals")&&item.status==="pending"){
-      const paused=document.createElement("span");paused.className="admin-status-note";paused.textContent="Payout processing paused";td.append(paused);
-      addAction("Reject","/api/admin/withdrawals/"+encodeURIComponent(item.id)+"/reject");
-    }
-    
-    tr.append(td);
-   }
-   tbody.append(tr);
+  const hasActions=["withdrawals","all_withdrawals","packages"].includes(columnKey);
+  const headRow=document.createElement("tr");defs.forEach(([label])=>{const th=document.createElement("th");th.textContent=label;headRow.append(th);});if(hasActions){const th=document.createElement("th");th.textContent="ACTIONS";headRow.append(th);}thead.replaceChildren(headRow);
+  let searchWrap=panel.querySelector("[data-admin-table-search]");
+  if(!searchWrap){
+   searchWrap=document.createElement("div");searchWrap.dataset.adminTableSearch="true";searchWrap.className="admin-table-search";
+   const input=document.createElement("input");input.type="search";input.autocomplete="off";input.setAttribute("aria-label","Search records by contact, name, reference or status");input.placeholder="Search by phone number, name, reference or status…";
+   const count=document.createElement("small");count.className="admin-search-count";searchWrap.append(input,count);
+   const host=panel.querySelector(".panel-head")||panel.querySelector(".page-intro")||panel;host.insertAdjacentElement("afterend",searchWrap);
+   input.addEventListener("input",()=>{adminSearchState.set(tab,input.value);drawRows();});
   }
+  const searchInput=searchWrap.querySelector("input");
+  const countNode=searchWrap.querySelector(".admin-search-count");
+  const currentQuery=adminSearchState.get(tab)||"";if(searchInput.value!==currentQuery)searchInput.value=currentQuery;
+  const searchable=value=>{try{return JSON.stringify(value??"").toLocaleLowerCase();}catch{return String(value??"").toLocaleLowerCase();}};
+  const drawRows=()=>{
+   const query=(searchInput.value||"").trim().toLocaleLowerCase();
+   const filtered=(records||[]).filter(item=>!query||searchable(item).includes(query));
+   tbody.replaceChildren();
+   if(countNode)countNode.textContent=query?filtered.length+" of "+(records||[]).length+" records":" "+(records||[]).length+" records";
+   if(!filtered.length){const tr=document.createElement("tr"),td=document.createElement("td");td.colSpan=(defs.length||1)+(hasActions?1:0);td.className="empty-cell";td.textContent=query?"No matching records. Try another phone number, name, reference or status.":"No records found.";tr.append(td);tbody.append(tr);return;}
+   for(const item of filtered){
+    const tr=document.createElement("tr");
+    for(const [label,get] of defs){const td=document.createElement("td");const value=get(item);if(label==="STATUS")td.append(statusBadge(value));else td.textContent=String(value??"—");tr.append(td);}
+    if(hasActions){
+     const td=document.createElement("td");
+     const addAction=(label,url)=>{const b=document.createElement("button");b.type="button";b.className="admin-row-action";b.textContent=label;b.addEventListener("click",async()=>{b.disabled=true;try{const response=await fetch(url,{method:"POST",credentials:"same-origin",headers:{"Accept":"application/json"}});const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||"Action failed.");loadAdminSection(location.hash.slice(1)||"overview");}catch(error){adminError(error.message);}finally{b.disabled=false;}});td.append(b);};
+     if((columnKey==="withdrawals"||columnKey==="all_withdrawals")&&item.status==="pending"){const paused=document.createElement("span");paused.className="admin-status-note";paused.textContent="Payout processing paused";td.append(paused);addAction("Reject","/api/admin/withdrawals/"+encodeURIComponent(item.id)+"/reject");}
+     tr.append(td);
+    }
+    tbody.append(tr);
+   }
+  };
+  drawRows();
  };
  const loadAdminSection=async tab=>{
   const section=tab==="overview"?"overview":tab==="packages"?"packages":tab==="investors"?"investors":tab==="investments"?"investments":tab==="deposits"?"deposits":tab==="withdrawals"?"withdrawals":tab==="all-deposits"?"all_deposits":tab==="successful-deposits"?"successful_deposits":tab==="all-withdrawals"?"all_withdrawals":tab==="successful-withdrawals"?"successful_withdrawals":tab==="active-customers"?"active_customers":tab==="referrals"?"referrals":tab==="audit"?"audit":null;
