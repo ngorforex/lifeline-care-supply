@@ -836,15 +836,19 @@ async function authApi(request, env, url) {
     const withdrawal = await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE id = ? LIMIT 1")
       .bind(withdrawalId).first();
     if (!withdrawal) return json({ error: "Withdrawal request not found." }, 404);
-    if (withdrawal.status !== "pending") return json({ error: "Only pending withdrawals can be actioned." }, 409);
+    let actionData={};try{actionData=await request.json();}catch{}
+    const confirmedProviderFailure=action==="reject"&&actionData.confirmProviderFailed===true&&withdrawal.provider_status==="submitting"&&withdrawal.status==="approved";
+    if (withdrawal.status !== "pending" && !confirmedProviderFailure) return json({ error: "Only pending withdrawals can be actioned. Approved payouts require explicit confirmation of provider failure." }, 409);
     if (action === "approve") {
       return json({
         error: "ObPay payout submission is paused until its live payout request contract is verified. The withdrawal remains pending and reserved; no payout was sent."
       }, 503);
     }
-    await releaseWithdrawal(env, withdrawal, "Withdrawal rejected by administrator");
+    await releaseWithdrawal(env, withdrawal, confirmedProviderFailure
+      ? "ObPay payout failure confirmed by administrator; reserved wallet funds released."
+      : "Withdrawal rejected by administrator");
     await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'withdrawal.rejected','withdrawal_request',?,?,?)")
-      .bind(crypto.randomUUID(), admin.id, withdrawal.id, JSON.stringify({ reference: withdrawal.reference }), new Date().toISOString()).run();
+      .bind(crypto.randomUUID(), admin.id, withdrawal.id, JSON.stringify({ reference: withdrawal.reference, confirmedProviderFailure }), new Date().toISOString()).run();
     return json({ ok: true, status: "rejected", reference: withdrawal.reference });
   }
 
