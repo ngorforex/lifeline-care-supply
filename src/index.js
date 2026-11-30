@@ -489,15 +489,19 @@ async function reconcilePendingObpay(env) {
   for(const row of completed.results||[]){try{await qualifyReferralCommissions(env,row);}catch(error){console.warn("Referral commission reconciliation deferred:",row.reference,String(error).slice(0,160));}}
   for(const row of withdrawals.results||[]){
     try{
+      // Reconciliation relies exclusively on the provider's transaction lookup.
+      // Webhook event labels cannot promote an unconfirmed payout to success or failure.
       const p=await verifyObpayPayoutTransaction(env,row.reference,row);
-      const verifiedStatus=providerStatus(p.status||p.payment_status||p.state);
-      const status=verifiedStatus==="pending"?await eventStatusFor(row.reference):verifiedStatus;
+      const status=providerStatus(p.status||p.payment_status||p.state);
       if(status==="success"){
         await settleWithdrawal(env,row);
-        await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',updated_at=? WHERE id=? AND status IN ('approved','pending')").bind(p.__verifiedTransactionId,row.reference,new Date().toISOString(),row.id).run();
-        await markEvents(row.reference);completedWithdrawals++;
-      }else if(status==="failed"&&row.status!=="completed"){await releaseWithdrawal(env,row,"ObPay payout failed");await markEvents(row.reference);failed++;}
-    }catch(error){console.warn("Pending ObPay payout reconciliation deferred:",row.reference,String(error).slice(0,160));}
+        const updated=await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',review_note=NULL,updated_at=? WHERE id=? AND status IN ('approved','pending','completed')").bind(p.__verifiedTransactionId,row.reference,new Date().toISOString(),row.id).run();
+        if(updated.meta?.changes){await markEvents(row.reference);completedWithdrawals++;}
+      }else if(status==="failed"&&row.status!=="completed"){
+        await releaseWithdrawal(env,row,"ObPay confirmed payout failed during reconciliation");
+        await markEvents(row.reference);failed++;
+      }
+    }catch(error){console.warn("ObPay payout reconciliation deferred:",row.reference,String(error).slice(0,160));}
   }
   return {completedDeposits,completedWithdrawals,failed};
 }
@@ -740,6 +744,36 @@ async function authApi(request, env, url) {
         .bind(crypto.randomUUID(),admin.id,reference,JSON.stringify({amountUGX:amount,phone,reference,status:"uncertain_or_failed",message:"Provider did not confirm initiation; check ObPay before retrying."}),new Date().toISOString()).run();
       return json({error:"ObPay did not confirm the collection. Check the merchant account and audit record before retrying; do not submit a duplicate.",reference},502);
     }
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/admin/obpay/reconcile-withdrawals") {
+    const admin=await currentAdmin(request,env);
+    if(!admin)return json({error:"Authentication required."},401);
+    if(!["super_admin","finance_admin"].includes(admin.role))return json({error:"Your administrator role cannot reconcile payouts."},403);
+    const rows=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE payout_method='ObPay Mobile Money' AND (status IN ('approved','pending') OR (status='completed' AND (provider_transaction_id IS NULL OR provider_transaction_id=''))) ORDER BY created_at LIMIT 100").all();
+    const results=[];
+    for(const row of rows.results||[]){
+      try{
+        const verified=await verifyObpayPayoutTransaction(env,row.reference,row);
+        const state=providerStatus(verified.status||verified.payment_status||verified.state);
+        if(state==="success"){
+          await settleWithdrawal(env,row);
+          await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',review_note=NULL,updated_at=? WHERE id=? AND status IN ('approved','pending','completed')").bind(verified.__verifiedTransactionId,row.reference,new Date().toISOString(),row.id).run();
+          results.push({reference:row.reference,status:"completed",providerTransactionId:verified.__verifiedTransactionId});
+        }else if(state==="failed"&&row.status!=="completed"){
+          await releaseWithdrawal(env,row,"ObPay confirmed payout failed during admin reconciliation");
+          results.push({reference:row.reference,status:"failed_funds_released"});
+        }else{
+          results.push({reference:row.reference,status:"processing_unconfirmed"});
+        }
+      }catch(error){
+        console.warn("Admin payout reconciliation deferred:",row.reference,String(error).slice(0,160));
+        results.push({reference:row.reference,status:"needs_manual_obpay_check"});
+      }
+    }
+    await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'obpay.withdrawals_reconciled','payment_provider','obpay',?,?)")
+      .bind(crypto.randomUUID(),admin.id,JSON.stringify({checked:results.length,results}),new Date().toISOString()).run();
+    return json({ok:true,checked:results.length,results});
   }
 
   if (request.method === "POST" && url.pathname === "/api/admin/obpay/payout") {
