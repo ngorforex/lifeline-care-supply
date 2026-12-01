@@ -281,7 +281,10 @@ async function obpay(env, path, method="GET", payload=null, allowUncertain=false
   if (allowUncertain && (response.status===202 || response.status===409)) return data.data || data.result || data;
   if (!response.ok || data.success===false || data.ok===false || String(data.status||"").toLowerCase()==="error") {
     const message = data.error || data.message || data.detail || "ObPay request failed.";
-    throw new Error("ObPay HTTP "+response.status+": "+String(message).slice(0,180));
+    const error = new Error("ObPay HTTP "+response.status+": "+String(message).replace(/[\\r\\n\\t]+/g," ").slice(0,180));
+    error.providerHttpStatus = response.status;
+    error.providerCode = String(data.code || data.error_code || "").slice(0,60);
+    throw error;
   }
   return data.data || data.result || data.transaction || data.payment || data;
 }
@@ -430,7 +433,7 @@ async function releaseWithdrawal(env, withdrawal, reason) {
   const wallet="wallet-"+withdrawal.investor_id;
   const txId="withdrawal-release-"+withdrawal.id;
   await postLedger(env,{id:txId,reference:"WREL-"+withdrawal.reference,key:"withdrawal_release:"+withdrawal.id,type:"withdrawal_release",userId:withdrawal.investor_id,description:reason,debitAccount:clearing,creditAccount:wallet,amount:Number(withdrawal.amount_minor)});
-  await env.DB.prepare("UPDATE withdrawal_requests SET status='rejected',provider_status='failed',updated_at=? WHERE id=? AND status NOT IN ('completed','rejected')").bind(new Date().toISOString(),withdrawal.id).run();
+  await env.DB.prepare("UPDATE withdrawal_requests SET status='rejected',provider_status='failed',review_note=COALESCE(review_note,?),updated_at=? WHERE id=? AND status NOT IN ('completed','rejected')").bind(String(reason||"Provider confirmed payout failure").slice(0,220),new Date().toISOString(),withdrawal.id).run();
 }
 
 
@@ -475,7 +478,7 @@ async function reconcilePendingObpay(env) {
     await env.DB.prepare("UPDATE provider_webhook_events SET processed_at=? WHERE provider='obpay' AND provider_reference=? AND processed_at IS NULL").bind(new Date().toISOString(),reference).run();
   };
   for(const row of deposits.results||[]){
-    const item={reference:row.reference,status:"pending",amountUGX:Number(row.amount_minor)/100};
+    const item={reference:row.reference,status:"pending",amountUGX:Number(row.amount_minor)};
     try{
       const p=await verifyObpayDepositTransaction(env,row.reference,row);
       const status=providerStatus(p.status||p.payment_status||p.state);
@@ -497,7 +500,7 @@ async function reconcilePendingObpay(env) {
   const completed=await env.DB.prepare("SELECT * FROM deposit_requests WHERE status='completed' ORDER BY updated_at DESC LIMIT 100").all();
   for(const row of completed.results||[]){try{await qualifyReferralCommissions(env,row);}catch(error){console.warn("Referral commission reconciliation deferred:",row.reference,String(error).slice(0,160));}}
   for(const row of withdrawals.results||[]){
-    const item={reference:row.reference,status:"still_processing",amountUGX:Number(row.amount_minor)/100};
+    const item={reference:row.reference,status:"still_processing",amountUGX:Number(row.amount_minor)};
     try{
       const p=await verifyObpayPayoutTransaction(env,row.reference,row);
       const status=providerStatus(p.status||p.payment_status||p.state);
@@ -1470,8 +1473,10 @@ async function authApi(request, env, url) {
       await env.DB.prepare("UPDATE withdrawal_requests SET provider_reference=?,payout_details_private=?,provider_transaction_id=?,provider_status=?,updated_at=? WHERE id=? AND status='approved'")
         .bind(providerReference,JSON.stringify({recipientName,phone:payoutPhone,currency:"UGX",providerFee:Number.isFinite(providerFee)?providerFee:null,totalDebit:Number.isFinite(totalDebit)?totalDebit:null,recipientGets:Number.isFinite(recipientGets)?recipientGets:null,feeMode,feeDataValid}),String(provider.transaction_id||provider.id||providerReference),providerState==="failed"?"failed":"pending",new Date().toISOString(),id).run();
       if(providerState==="failed"){
+        await env.DB.prepare("UPDATE withdrawal_requests SET review_note=?,updated_at=? WHERE id=? AND status='approved'")
+          .bind("ObPay confirmed payout failure"+(provider.message?": "+String(provider.message).replace(/[\\r\\n\\t]+/g," ").slice(0,140):"."),new Date().toISOString(),id).run();
         const row=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE id=?").bind(id).first();
-        await releaseWithdrawal(env,row,"ObPay rejected the automatic payout");
+        await releaseWithdrawal(env,row,"ObPay confirmed the automatic payout failed");
         return json({error:"ObPay confirmed the payout failed. Reserved wallet funds have been released.",reference},502);
       }
       // An accepted payout stays in processing until the transaction lookup confirms success.
@@ -1492,7 +1497,14 @@ async function authApi(request, env, url) {
       }
       return json({ok:true,reference,status:providerState==="success"?"completed":"processing",grossAmount:amount,taxAmount:tax,payoutAmount,message:providerState==="success"?"Payout completed.":"Payout submitted to ObPay and is being processed."},201);
     }catch(error){
-      console.error("Automatic ObPay payout submission/reconciliation deferred:",reference,String(error).slice(0,240));
+      const providerHttpStatus=Number(error?.providerHttpStatus||0);
+      const rawMessage=String(error?.message||"Provider response was not received.").replace(/[\\r\\n\\t]+/g," ").replace(/(?:\\+?256|0)7\\d{8}/g,"[redacted phone]").slice(0,200);
+      const diagnostic=providerHttpStatus
+        ? "ObPay rejected/blocked payout request (HTTP "+providerHttpStatus+")"+(error?.providerCode?" code "+String(error.providerCode).slice(0,40):"")+": "+rawMessage
+        : "Payout submission outcome uncertain: "+rawMessage;
+      await env.DB.prepare("UPDATE withdrawal_requests SET review_note=?,updated_at=? WHERE id=? AND status='approved'")
+        .bind(diagnostic,new Date().toISOString(),id).run();
+      console.error("Automatic ObPay payout submission/reconciliation deferred:",reference,diagnostic);
       return json({ok:true,reference,status:"processing",grossAmount:amount,taxAmount:tax,payoutAmount,message:"Your payout is being checked. Do not submit it again."},202);
     }
   }
