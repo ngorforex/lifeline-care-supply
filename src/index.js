@@ -396,9 +396,11 @@ async function handleObpayWebhook(request, env) {
     if(deposit){
       const verified=await verifyObpayDepositTransaction(env,reference,deposit);
       const verifiedStatus=providerStatus(verified.status||verified.payment_status||verified.state);
-      const finalStatus=verifiedStatus==="pending"?eventStatus:verifiedStatus;
-      if(finalStatus==="success") await postDepositCredit(env,deposit,verified);
-      else if(finalStatus==="failed") await env.DB.prepare("UPDATE deposit_requests SET provider_status='failed',status='rejected',updated_at=? WHERE id=? AND status='pending'").bind(now,deposit.id).run();
+      // A signed webhook is only a reconciliation signal. It must never override
+      // a pending/unknown authoritative transaction lookup and trigger a wallet credit.
+      if(verifiedStatus==="pending") return json({error:"ObPay deposit is not yet confirmed; retry webhook after final settlement."},503);
+      if(verifiedStatus==="success") await postDepositCredit(env,deposit,verified);
+      else if(verifiedStatus==="failed") await env.DB.prepare("UPDATE deposit_requests SET provider_status='failed',status='rejected',updated_at=? WHERE id=? AND status='pending'").bind(now,deposit.id).run();
     }else if(withdrawal){
       const verified=await verifyObpayPayoutTransaction(env,reference,withdrawal);
       const verifiedStatus=providerStatus(verified.status||verified.payment_status||verified.state);
@@ -463,18 +465,15 @@ async function reconcilePendingObpay(env) {
   const deposits=await env.DB.prepare("SELECT * FROM deposit_requests WHERE status='pending' AND payment_method='ObPay Mobile Money' ORDER BY created_at LIMIT 100").all();
   const withdrawals=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE (status IN ('approved','pending') OR (status='completed' AND provider_transaction_id IS NULL)) AND payout_method='ObPay Mobile Money' ORDER BY created_at LIMIT 100").all();
   let completedDeposits=0,completedWithdrawals=0,failed=0;
-  const eventStatusFor=async reference=>{
-    const event=await env.DB.prepare("SELECT event_type FROM provider_webhook_events WHERE provider='obpay' AND provider_reference=? AND processed_at IS NULL ORDER BY received_at DESC LIMIT 1").bind(reference).first();
-    return providerStatus(event?.event_type);
-  };
   const markEvents=async reference=>{
     await env.DB.prepare("UPDATE provider_webhook_events SET processed_at=? WHERE provider='obpay' AND provider_reference=? AND processed_at IS NULL").bind(new Date().toISOString(),reference).run();
   };
   for(const row of deposits.results||[]){
     try{
       const p=await verifyObpayDepositTransaction(env,row.reference,row);
-      const verifiedStatus=providerStatus(p.status||p.payment_status||p.state);
-      const status=verifiedStatus==="pending"?await eventStatusFor(row.reference):verifiedStatus;
+      const status=providerStatus(p.status||p.payment_status||p.state);
+      // Webhook event labels are hints only. A pending/unknown provider lookup
+      // leaves the deposit pending and uncredited until a final lookup is available.
       if(status==="success"){await postDepositCredit(env,row,p);await markEvents(row.reference);completedDeposits++;}
       else if(status==="failed"){await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='failed',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();await markEvents(row.reference);failed++;}
     }catch(error){
