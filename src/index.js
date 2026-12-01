@@ -393,6 +393,11 @@ async function handleObpayWebhook(request, env) {
   try{
     const deposit=await env.DB.prepare("SELECT * FROM deposit_requests WHERE reference=? LIMIT 1").bind(reference).first();
     const withdrawal=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE reference=? LIMIT 1").bind(reference).first();
+    if(!deposit&&!withdrawal){
+      // Keep unmatched signed events unprocessed so a delayed local write can be reconciled
+      // on provider retry; never silently consume an event with an unknown reference.
+      return json({error:"No local transaction matches this ObPay reference yet; retry delivery later."},503);
+    }
     if(deposit){
       const verified=await verifyObpayDepositTransaction(env,reference,deposit);
       const verifiedStatus=providerStatus(verified.status||verified.payment_status||verified.state);
@@ -480,8 +485,11 @@ async function reconcilePendingObpay(env) {
     }catch(error){
       const message=String(error).replace(/^Error:\s*/,"").slice(0,240);
       if(/ObPay HTTP 404: No transaction with that reference/i.test(message)){
-        await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='not_found',review_note='ObPay returned 404: no transaction exists for this reference. No deposit was collected.',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();
-        await markEvents(row.reference);failed++;item.status="not_found";
+        // A lookup 404 is not proof that a collection was never initiated or paid.
+        // Preserve the customer request as pending and surface it for investigation.
+        await env.DB.prepare("UPDATE deposit_requests SET provider_status='not_found',review_note='ObPay lookup returned 404. Deposit remains pending; verify the merchant dashboard before any rejection.',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();
+        item.status="needs_investigation";
+        item.message="ObPay lookup returned 404. Deposit remains pending and has not been credited or rejected; check the merchant dashboard.";
       }else {item.status="needs_investigation";item.message=message;}
     }
     depositResults.push(item);
@@ -930,7 +938,7 @@ async function authApi(request, env, url) {
         env.DB.prepare("SELECT COUNT(*) AS count FROM users").first(),
         env.DB.prepare("SELECT COUNT(*) AS count FROM investments WHERE status = 'active'").first(),
         env.DB.prepare("SELECT COUNT(*) AS count FROM deposit_requests WHERE status IN ('pending','under_review')").first(),
-        env.DB.prepare("SELECT COUNT(*) AS count FROM withdrawal_requests WHERE status IN ('pending','under_review')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS count FROM withdrawal_requests WHERE status IN ('pending','under_review') OR (status='approved' AND provider_status IN ('submitting','pending','not_found'))").first(),
         env.DB.prepare("SELECT COALESCE(SUM(amount_minor),0) AS total FROM deposit_requests WHERE status = 'completed'").first(),
         env.DB.prepare("SELECT COALESCE(SUM(amount_minor),0) AS total FROM withdrawal_requests WHERE status = 'completed'").first(),
         env.DB.prepare("SELECT COALESCE(SUM(amount_minor),0) AS total FROM deposit_requests WHERE status = 'completed' AND date(created_at,'+3 hours') = date('now','+3 hours')").first(),
@@ -1305,9 +1313,11 @@ async function authApi(request, env, url) {
       // a second collection for the same customer action.
       return json({ok:true,reference,status:providerState==="success"?"verification_required":"pending",promptSent:result.prompt_sent===true,duplicate:result.duplicate===true,checkoutUrl:typeof result.checkout_url==="string"?result.checkout_url:null,message:typeof result.message==="string"?result.message:"Check the payment prompt on your phone.",provider:result},201);
     }catch(error){
-      console.error("ObPay collection initiation failed:",error);
-      await env.DB.prepare("UPDATE deposit_requests SET provider_status='initiation_failed',updated_at=? WHERE id=?").bind(new Date().toISOString(),id).run();
-      return json({error:"ObPay could not start this payment. No wallet credit was made.",reference},502);
+      console.error("ObPay collection initiation outcome is uncertain:",error);
+      // Network failures/timeouts can happen after ObPay accepted the collection.
+      // Retain the same reference for reconciliation and prevent a duplicate retry.
+      await env.DB.prepare("UPDATE deposit_requests SET provider_status='submission_uncertain',review_note='Collection initiation response was not received. Reconcile this reference before creating another collection.',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),id).run();
+      return json({ok:true,status:"processing",reference,message:"Your deposit request is being checked with the payment provider. Do not submit another payment request for this transaction."},202);
     }
   }
   if (request.method === "POST" && url.pathname === "/api/investor/withdrawals") {
@@ -1384,8 +1394,9 @@ async function authApi(request, env, url) {
     const clearing=await ensurePlatformAccount(env,"PLATFORM_WITHDRAWAL_CLEARING","ObPay withdrawal clearing");
     const wallet="wallet-"+investor.id;
     const details=JSON.stringify({recipientName:verifiedName,phone:payoutPhone,currency:"UGX",nameVerified:true,verifiedNetwork:verifiedRecipient.network||null});
-    await env.DB.prepare("INSERT INTO withdrawal_requests(id,reference,investor_id,amount_minor,currency,payout_method,payout_details_private,payout_phone_e164,payout_amount_minor,tax_amount_minor,status,created_at,updated_at) VALUES(?,?,?,?,'UGX','ObPay Mobile Money',?,?,?,?,'pending',?,?)")
-      .bind(id,reference,investor.id,amount,details,phone,payoutAmount,tax,now,now).run();
+    const insertedWithdrawal=await env.DB.prepare("INSERT INTO withdrawal_requests(id,reference,investor_id,amount_minor,currency,payout_method,payout_details_private,payout_phone_e164,payout_amount_minor,tax_amount_minor,status,created_at,updated_at) SELECT ?,?,?,?,'UGX','ObPay Mobile Money',?,?,?,?,'pending',?,? WHERE COALESCE((SELECT SUM(amount_minor) FROM withdrawal_requests WHERE investor_id=? AND status IN ('pending','approved','completed') AND date(datetime(created_at,'+3 hours'))=date('now','+3 hours')),0)+?<=?")
+      .bind(id,reference,investor.id,amount,details,phone,payoutAmount,tax,now,now,investor.id,amount,dailyLimit).run();
+    if(!insertedWithdrawal.meta?.changes)return json({error:"Your maximum withdrawal is UGX 10,000 per EAT day. Another request may have been submitted at the same time; refresh your balance and try again tomorrow."},429);
     try{
       await postLedger(env,{id:"withdrawal-reserve-"+id,reference:"WRES-"+reference,key:"withdrawal_reserve:"+id,type:"withdrawal_reserve",userId:investor.id,description:"Reserve wallet funds for automatic ObPay withdrawal",debitAccount:wallet,creditAccount:clearing,amount,requireAvailable:true});
     }catch(error){const reserve=await env.DB.prepare("SELECT id FROM ledger_transactions WHERE id=?").bind("withdrawal-reserve-"+id).first();if(!reserve)await env.DB.prepare("DELETE FROM withdrawal_requests WHERE id=?").bind(id).run();throw error;}
