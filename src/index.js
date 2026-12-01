@@ -504,8 +504,17 @@ async function reconcilePendingObpay(env) {
       }else if(status==="failed"&&row.status==="completed") item.status="provider_failed_but_locally_completed";
       else item.status="still_processing";
     }catch(error){
-      item.status="needs_investigation";
-      item.message=String(error).replace(/^Error:\s*/,"").slice(0,240);
+      const message=String(error).replace(/^Error:\s*/,"").slice(0,240);
+      if(/ObPay HTTP 404: No transaction with that reference/i.test(message)){
+        // A 404 is not proof that an in-flight payout was never accepted.
+        // Flag for explicit administrator review; never release automatically.
+        await env.DB.prepare("UPDATE withdrawal_requests SET provider_status='not_found',review_note=?,updated_at=? WHERE id=? AND status IN ('approved','pending') AND provider_status IN ('submitting','pending','not_found')").bind("ObPay lookup returned 404. Merchant dashboard checked; administrator confirmation is required before releasing reserved funds.",new Date().toISOString(),row.id).run();
+        item.status="not_found_needs_admin_confirmation";
+        item.message="ObPay returned 404. Funds remain reserved pending administrator confirmation.";
+      }else{
+        item.status="needs_investigation";
+        item.message=message;
+      }
     }
     withdrawalResults.push(item);
   }
