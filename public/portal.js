@@ -28,8 +28,11 @@ function statusKey(value){
  return aliases[raw]||"neutral";
 }
 function statusLabel(value){
+ const raw=String(value??"").trim().toLowerCase().replace(/[\\s-]+/g,"_");
+ const special={eligible:"Eligible to withdraw",not_eligible:"Not eligible to withdraw",daily_limit:"Daily limit reached",insufficient_balance:"Insufficient balance"};
+ if(special[raw])return special[raw];
  const key=statusKey(value);if(key==="neutral")return String(value??"—").replaceAll("_"," ").replace(/\\b\\w/g,ch=>ch.toUpperCase());
- const labels={success:"Successful",eligible:"Eligible to withdraw",active:"Active",pending:"Pending",processing:"Processing",daily_limit:"Daily limit reached",failed:"Failed",rejected:"Rejected",cancelled:"Cancelled",expired:"Expired",inactive:"Insufficient balance",blocked:"Not eligible to withdraw",refunded:"Refunded"};
+ const labels={success:"Successful",active:"Active",pending:"Pending",processing:"Processing",failed:"Failed",rejected:"Rejected",cancelled:"Cancelled",expired:"Expired",inactive:"Inactive",blocked:"Blocked",refunded:"Refunded"};
  return labels[key]||String(value);
 }
 function statusBadge(value){
