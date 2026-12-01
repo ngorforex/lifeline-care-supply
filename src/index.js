@@ -464,47 +464,54 @@ async function recordObpayHealth(env) {
 async function reconcilePendingObpay(env) {
   const deposits=await env.DB.prepare("SELECT * FROM deposit_requests WHERE status='pending' AND payment_method='ObPay Mobile Money' ORDER BY created_at LIMIT 100").all();
   const withdrawals=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE (status IN ('approved','pending') OR (status='completed' AND provider_transaction_id IS NULL)) AND payout_method='ObPay Mobile Money' ORDER BY created_at LIMIT 100").all();
+  const depositResults=[],withdrawalResults=[];
   let completedDeposits=0,completedWithdrawals=0,failed=0;
   const markEvents=async reference=>{
     await env.DB.prepare("UPDATE provider_webhook_events SET processed_at=? WHERE provider='obpay' AND provider_reference=? AND processed_at IS NULL").bind(new Date().toISOString(),reference).run();
   };
   for(const row of deposits.results||[]){
+    const item={reference:row.reference,status:"pending",amountUGX:Number(row.amount_minor)/100};
     try{
       const p=await verifyObpayDepositTransaction(env,row.reference,row);
       const status=providerStatus(p.status||p.payment_status||p.state);
-      // Webhook event labels are hints only. A pending/unknown provider lookup
-      // leaves the deposit pending and uncredited until a final lookup is available.
-      if(status==="success"){await postDepositCredit(env,row,p);await markEvents(row.reference);completedDeposits++;}
-      else if(status==="failed"){await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='failed',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();await markEvents(row.reference);failed++;}
+      if(status==="success"){await postDepositCredit(env,row,p);await markEvents(row.reference);completedDeposits++;item.status="completed";}
+      else if(status==="failed"){await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='failed',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();await markEvents(row.reference);failed++;item.status="failed";}
+      else item.status="still_processing";
     }catch(error){
-      const message=String(error);
+      const message=String(error).replace(/^Error:\s*/,"").slice(0,240);
       if(/ObPay HTTP 404: No transaction with that reference/i.test(message)){
         await env.DB.prepare("UPDATE deposit_requests SET status='rejected',provider_status='not_found',review_note='ObPay returned 404: no transaction exists for this reference. No deposit was collected.',updated_at=? WHERE id=? AND status='pending'").bind(new Date().toISOString(),row.id).run();
-        await markEvents(row.reference);failed++;
-      }else console.warn("Pending ObPay deposit reconciliation deferred:",row.reference,message.slice(0,160));
+        await markEvents(row.reference);failed++;item.status="not_found";
+      }else {item.status="needs_investigation";item.message=message;}
     }
+    depositResults.push(item);
   }
   const completed=await env.DB.prepare("SELECT * FROM deposit_requests WHERE status='completed' ORDER BY updated_at DESC LIMIT 100").all();
   for(const row of completed.results||[]){try{await qualifyReferralCommissions(env,row);}catch(error){console.warn("Referral commission reconciliation deferred:",row.reference,String(error).slice(0,160));}}
   for(const row of withdrawals.results||[]){
+    const item={reference:row.reference,status:"still_processing",amountUGX:Number(row.amount_minor)/100};
     try{
-      // Reconciliation relies exclusively on the provider's transaction lookup.
-      // Webhook event labels cannot promote an unconfirmed payout to success or failure.
       const p=await verifyObpayPayoutTransaction(env,row.reference,row);
       const status=providerStatus(p.status||p.payment_status||p.state);
       if(status==="success"){
         await settleWithdrawal(env,row);
         const updated=await env.DB.prepare("UPDATE withdrawal_requests SET provider_transaction_id=?,provider_reference=?,status='completed',provider_status='successful',review_note=NULL,updated_at=? WHERE id=? AND status IN ('approved','pending','completed')").bind(p.__verifiedTransactionId,row.reference,new Date().toISOString(),row.id).run();
-        if(updated.meta?.changes){await markEvents(row.reference);completedWithdrawals++;}
+        if(updated.meta?.changes){await markEvents(row.reference);completedWithdrawals++;item.status="completed";}
+        else item.status="state_changed_review";
       }else if(status==="failed"&&row.status!=="completed"){
         await releaseWithdrawal(env,row,"ObPay confirmed payout failed during reconciliation");
-        await markEvents(row.reference);failed++;
-      }
-    }catch(error){console.warn("ObPay payout reconciliation deferred:",row.reference,String(error).slice(0,160));}
+        await markEvents(row.reference);failed++;item.status="failed_funds_released";
+      }else if(status==="failed"&&row.status==="completed") item.status="provider_failed_but_locally_completed";
+      else item.status="still_processing";
+    }catch(error){
+      item.status="needs_investigation";
+      item.message=String(error).replace(/^Error:\s*/,"").slice(0,240);
+    }
+    withdrawalResults.push(item);
   }
-  return {completedDeposits,completedWithdrawals,failed};
+  const counts=list=>({checked:list.length,completed:list.filter(x=>x.status==="completed").length,processing:list.filter(x=>x.status==="still_processing").length,needsInvestigation:list.filter(x=>["needs_investigation","state_changed_review","provider_failed_but_locally_completed"].includes(x.status)).length,failed:list.filter(x=>["failed","failed_funds_released","not_found"].includes(x.status)).length});
+  return {completedDeposits,completedWithdrawals,failed,depositSummary:counts(depositResults),withdrawalSummary:counts(withdrawalResults),deposits:depositResults,withdrawals:withdrawalResults,limits:{deposits:100,withdrawals:100}};
 }
-
 
 async function verifyObpayPayoutTransaction(env, reference, withdrawal) {
   const response=await obpay(env,"/transactions/"+encodeURIComponent(reference));
