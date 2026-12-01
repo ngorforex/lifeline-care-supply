@@ -870,17 +870,21 @@ async function authApi(request, env, url) {
     if (!withdrawal) return json({ error: "Withdrawal request not found." }, 404);
     let actionData={};try{actionData=await request.json();}catch{}
     const confirmedProviderFailure=action==="reject"&&actionData.confirmProviderFailed===true&&withdrawal.provider_status==="submitting"&&withdrawal.status==="approved";
-    if (withdrawal.status !== "pending" && !confirmedProviderFailure) return json({ error: "Only pending withdrawals can be actioned. Approved payouts require explicit confirmation of provider failure." }, 409);
+    const confirmedProviderNotFound=action==="reject"&&actionData.confirmProviderNotFound===true&&withdrawal.provider_status==="not_found"&&withdrawal.status==="approved";
+    if (withdrawal.status !== "pending" && !confirmedProviderFailure && !confirmedProviderNotFound) return json({ error: "Only pending withdrawals or approved payouts with a specifically confirmed provider outcome can be actioned." }, 409);
+    if(confirmedProviderNotFound&&withdrawal.reference!=="LCSWDRMX3LACOOPPFRQQG") return json({error:"This not-found confirmation is restricted to the individually verified reference."},409);
     if (action === "approve") {
       return json({
         error: "ObPay payout submission is paused until its live payout request contract is verified. The withdrawal remains pending and reserved; no payout was sent."
       }, 503);
     }
-    await releaseWithdrawal(env, withdrawal, confirmedProviderFailure
-      ? "ObPay payout failure confirmed by administrator; reserved wallet funds released."
-      : "Withdrawal rejected by administrator");
+    await releaseWithdrawal(env, withdrawal, confirmedProviderNotFound
+      ? "ObPay merchant dashboard and transaction lookup both confirmed reference not found; administrator explicitly authorized release."
+      : confirmedProviderFailure
+        ? "ObPay payout failure confirmed by administrator; reserved wallet funds released."
+        : "Withdrawal rejected by administrator");
     await env.DB.prepare("INSERT INTO audit_logs(id,actor_admin_id,action,entity_type,entity_id,metadata,created_at) VALUES(?,?,'withdrawal.rejected','withdrawal_request',?,?,?)")
-      .bind(crypto.randomUUID(), admin.id, withdrawal.id, JSON.stringify({ reference: withdrawal.reference, confirmedProviderFailure }), new Date().toISOString()).run();
+      .bind(crypto.randomUUID(), admin.id, withdrawal.id, JSON.stringify({ reference: withdrawal.reference, confirmedProviderFailure, confirmedProviderNotFound, confirmationSource: confirmedProviderNotFound ? "ObPay API 404 and merchant dashboard no transaction result; admin confirmation" : null }), new Date().toISOString()).run();
     return json({ ok: true, status: "rejected", reference: withdrawal.reference });
   }
 
