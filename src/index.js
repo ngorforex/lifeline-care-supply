@@ -517,24 +517,33 @@ async function verifyObpayPayoutTransaction(env, reference, withdrawal) {
   const response=await obpay(env,"/transactions/"+encodeURIComponent(reference));
   const data=response.transaction||response.payout||response.payment||response;
   const actualReference=String(data.reference||data.provider_reference||data.transaction_reference||data.merchant_reference||data.merchantReference||data.order_reference||"");
-  const rawAmount=data.recipient_gets??data.recipient_amount??data.payout_amount??data.net_amount??data.amount_minor??data.amount??data.transaction_amount;
   const currency=String(data.currency||data.currency_code||"").toUpperCase();
   const transactionId=String(data.transaction_id||data.transactionId||data.provider_transaction_id||data.providerTransactionId||data.oboTransactionId||data.id||"");
-  const expectedAmount=Number(withdrawal.payout_amount_minor??(Number(withdrawal.amount_minor)-Number(withdrawal.tax_amount_minor||0)));
-  const mismatches=[];
-  if(actualReference!==reference)mismatches.push("merchant reference mismatch or missing");
-  if(rawAmount===undefined||rawAmount===null)mismatches.push("recipient amount missing");
-  else if(!Number.isSafeInteger(Number(rawAmount)))mismatches.push("recipient amount is not an integer");
-  else if(Number(rawAmount)!==expectedAmount)mismatches.push("recipient amount mismatch (expected minor units "+expectedAmount+", provider returned "+Number(rawAmount)+")");
-  if(currency!=="UGX")mismatches.push("currency mismatch or missing (provider returned "+(currency||"blank")+")");
-  if(!transactionId)mismatches.push("provider transaction ID missing");
-  if(mismatches.length){
+  const type=String(data.type||data.transaction_type||"").toLowerCase();
+  const status=providerStatus(data.status||data.payment_status||data.state);
+  const identityErrors=[];
+  if(actualReference!==reference)identityErrors.push("merchant reference mismatch or missing");
+  if(type!=="payout")identityErrors.push("transaction type is not confirmed as payout");
+  if(currency!=="UGX")identityErrors.push("currency mismatch or missing (provider returned "+(currency||"blank")+")");
+  if(!transactionId)identityErrors.push("provider transaction ID missing");
+  if(identityErrors.length){
     const keys=Object.keys(data||{}).filter(key=>!/phone|name|email|token|secret|account|address/i.test(key)).slice(0,30);
-    throw new Error("ObPay payout verification needs investigation: "+mismatches.join("; ")+". Available response fields: "+keys.join(", ")+". Funds remain reserved.");
+    throw new Error("ObPay payout identity verification failed: "+identityErrors.join("; ")+". Available response fields: "+keys.join(", ")+". Funds remain reserved.");
   }
-  // Only compare fields explicitly identifying the payout beneficiary. ObPay's
-  // generic phone/phone_number fields can describe the transaction initiator.
-  // The beneficiary number was already verified by /verify-name before submission.
+  // A provider-confirmed failure means no recipient payout was completed. Verify
+  // immutable transaction identity first, then allow the caller to release the
+  // reserved gross amount. Do not require a recipient amount for failed records:
+  // ObPay may report amount=0 in its API lookup while the merchant dashboard
+  // retains the original gross request amount for the failed payout.
+  if(status==="failed")return {...data,__verifiedTransactionId:transactionId,__verifiedStatus:"failed"};
+  const rawAmount=data.recipient_gets??data.recipient_amount??data.payout_amount??data.net_amount??data.amount_minor??data.amount??data.transaction_amount;
+  const expectedAmount=Number(withdrawal.payout_amount_minor??(Number(withdrawal.amount_minor)-Number(withdrawal.tax_amount_minor||0)));
+  const amountNumber=rawAmount===undefined||rawAmount===null?NaN:Number(rawAmount);
+  if(!Number.isSafeInteger(amountNumber)||amountNumber!==expectedAmount){
+    const keys=Object.keys(data||{}).filter(key=>!/phone|name|email|token|secret|account|address/i.test(key)).slice(0,30);
+    throw new Error("ObPay payout amount verification needs investigation: expected recipient amount "+expectedAmount+" in stored UGX units; provider amount field was "+(Number.isFinite(amountNumber)?amountNumber:"missing")+". Provider dashboard may display gross amount separately. Available response fields: "+keys.join(", ")+". Funds remain reserved.");
+  }
+  // Only compare fields explicitly identifying the payout beneficiary.
   const rawPhone=data.recipient_phone||data.payee_phone||data.beneficiary_phone||data.receiver_phone||data.recipient_msisdn;
   if(rawPhone){
     const normalizeUgPhone=value=>{let digits=String(value||"").replace(/\D/g,"");if(digits.startsWith("0"))digits="256"+digits.slice(1);return digits;};
@@ -542,7 +551,7 @@ async function verifyObpayPayoutTransaction(env, reference, withdrawal) {
     const expected=normalizeUgPhone(withdrawal.payout_phone_e164);
     if(!expected||digits!==expected)throw new Error("ObPay payout beneficiary number mismatch; withdrawal remains reserved.");
   }
-  return {...data,__verifiedTransactionId:transactionId};
+  return {...data,__verifiedTransactionId:transactionId,__verifiedStatus:status};
 }
 async function settleWithdrawal(env, withdrawal) {
   const gross=Number(withdrawal.amount_minor);
