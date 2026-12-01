@@ -981,7 +981,29 @@ async function authApi(request, env, url) {
         COALESCE((SELECT SUM(CASE WHEN e.side='credit' THEN e.amount_minor ELSE -e.amount_minor END) FROM ledger_accounts a LEFT JOIN ledger_entries e ON e.account_id=a.id AND e.currency='UGX' WHERE a.owner_user_id=u.id AND a.account_code='WALLET_AVAILABLE' AND a.currency='UGX'),0) AS account_balance_minor,
         COALESCE((SELECT SUM(rc.amount_minor) FROM referral_commissions rc WHERE rc.referrer_user_id=u.id),0) AS referral_commission_earned_minor,
         (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id=u.id) AS users_referred,
-        COALESCE((SELECT SUM(w.amount_minor) FROM withdrawal_requests w WHERE w.investor_id=u.id AND w.status='completed' AND date(w.created_at,'+3 hours')=date('now','+3 hours')),0) AS today_withdrawal_minor
+        COALESCE((SELECT SUM(w.amount_minor) FROM withdrawal_requests w WHERE w.investor_id=u.id AND w.status='completed' AND date(w.created_at,'+3 hours')=date('now','+3 hours')),0) AS today_withdrawal_minor,
+        COALESCE((SELECT SUM(w.amount_minor) FROM withdrawal_requests w WHERE w.investor_id=u.id AND w.status='completed'),0) AS total_withdrawn_minor,
+        (SELECT COUNT(*) FROM withdrawal_requests w WHERE w.investor_id=u.id AND w.status='completed') AS completed_withdrawal_count,
+        (SELECT COUNT(DISTINCT r.referred_user_id) FROM referrals r WHERE r.referrer_user_id=u.id
+          AND EXISTS(SELECT 1 FROM deposit_requests d WHERE d.investor_id=r.referred_user_id AND d.status='completed')
+          AND EXISTS(SELECT 1 FROM investments ri WHERE ri.investor_id=r.referred_user_id)) AS qualified_referrals,
+        COALESCE((SELECT SUM(w.amount_minor) FROM withdrawal_requests w WHERE w.investor_id=u.id AND w.status IN ('pending','approved','completed') AND date(datetime(w.created_at,'+3 hours'))=date('now','+3 hours')),0) AS daily_withdrawal_used_minor,
+        CASE
+          WHEN EXISTS(SELECT 1 FROM withdrawal_eligibility_exceptions x WHERE x.user_id=u.id AND x.is_active=1) THEN 'eligible'
+          WHEN NOT EXISTS(SELECT 1 FROM deposit_requests d WHERE d.investor_id=u.id AND d.status='completed') THEN 'not_eligible'
+          WHEN NOT EXISTS(SELECT 1 FROM investments ai WHERE ai.investor_id=u.id AND ai.status='active') THEN 'not_eligible'
+          WHEN (SELECT COUNT(*) FROM withdrawal_requests cw WHERE cw.investor_id=u.id AND cw.status='completed')=1
+            AND (SELECT COUNT(DISTINCT r.referred_user_id) FROM referrals r WHERE r.referrer_user_id=u.id
+              AND EXISTS(SELECT 1 FROM deposit_requests d WHERE d.investor_id=r.referred_user_id AND d.status='completed')
+              AND EXISTS(SELECT 1 FROM investments ri WHERE ri.investor_id=r.referred_user_id))<2 THEN 'not_eligible'
+          WHEN (SELECT COUNT(*) FROM withdrawal_requests cw WHERE cw.investor_id=u.id AND cw.status='completed')>=2
+            AND (SELECT COUNT(DISTINCT r.referred_user_id) FROM referrals r WHERE r.referrer_user_id=u.id
+              AND EXISTS(SELECT 1 FROM deposit_requests d WHERE d.investor_id=r.referred_user_id AND d.status='completed')
+              AND EXISTS(SELECT 1 FROM investments ri WHERE ri.investor_id=r.referred_user_id))<1 THEN 'not_eligible'
+          WHEN COALESCE((SELECT SUM(w.amount_minor) FROM withdrawal_requests w WHERE w.investor_id=u.id AND w.status IN ('pending','approved','completed') AND date(datetime(w.created_at,'+3 hours'))=date('now','+3 hours')),0)>=10000 THEN 'daily_limit'
+          WHEN COALESCE((SELECT SUM(CASE WHEN e.side='credit' THEN e.amount_minor ELSE -e.amount_minor END) FROM ledger_accounts a LEFT JOIN ledger_entries e ON e.account_id=a.id AND e.currency='UGX' WHERE a.owner_user_id=u.id AND a.account_code='WALLET_AVAILABLE' AND a.currency='UGX'),0)<5000 THEN 'insufficient_balance'
+          ELSE 'eligible'
+        END AS withdrawal_eligibility
         FROM users u JOIN investor_profiles p ON p.user_id=u.id JOIN investments i ON i.investor_id=u.id
         WHERE i.status='active' ORDER BY u.created_at DESC LIMIT ?`;
 
