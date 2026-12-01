@@ -1473,11 +1473,13 @@ async function authApi(request, env, url) {
       await env.DB.prepare("UPDATE withdrawal_requests SET provider_reference=?,payout_details_private=?,provider_transaction_id=?,provider_status=?,updated_at=? WHERE id=? AND status='approved'")
         .bind(providerReference,JSON.stringify({recipientName,phone:payoutPhone,currency:"UGX",providerFee:Number.isFinite(providerFee)?providerFee:null,totalDebit:Number.isFinite(totalDebit)?totalDebit:null,recipientGets:Number.isFinite(recipientGets)?recipientGets:null,feeMode,feeDataValid}),String(provider.transaction_id||provider.id||providerReference),providerState==="failed"?"failed":"pending",new Date().toISOString(),id).run();
       if(providerState==="failed"){
+        const providerMessage=String(provider.message||provider.error||"").replace(/[\\r\\n\\t]+/g," ").slice(0,180);
+        const airtelPaused=/airtel\\s+money\\s+uganda/i.test(providerMessage)&&/paused/i.test(providerMessage)&&/nothing was sent/i.test(providerMessage)&&/nothing was taken/i.test(providerMessage);
         await env.DB.prepare("UPDATE withdrawal_requests SET review_note=?,updated_at=? WHERE id=? AND status='approved'")
-          .bind("ObPay confirmed payout failure"+(provider.message?": "+String(provider.message).replace(/[\\r\\n\\t]+/g," ").slice(0,140):"."),new Date().toISOString(),id).run();
+          .bind("SNAP PAY provider confirmed payout failure"+(providerMessage?": "+providerMessage:"."),new Date().toISOString(),id).run();
         const row=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE id=?").bind(id).first();
-        await releaseWithdrawal(env,row,"ObPay confirmed the automatic payout failed");
-        return json({error:"ObPay confirmed the payout failed. Reserved wallet funds have been released.",reference},502);
+        await releaseWithdrawal(env,row,"SNAP PAY confirmed the automatic payout failed");
+        return json({error:airtelPaused?"SNAP PAY is temporarily unable to process Airtel Money Uganda withdrawals. Please try again later. Your wallet balance has been restored; no payment was sent.":"SNAP PAY could not complete this withdrawal. Your reserved wallet balance has been restored. Please check your details or try again later.",reference},502);
       }
       // An accepted payout stays in processing until the transaction lookup confirms success.
       // Incomplete fee metadata is flagged for reconciliation, not treated as a failed payout.
@@ -1499,13 +1501,20 @@ async function authApi(request, env, url) {
     }catch(error){
       const providerHttpStatus=Number(error?.providerHttpStatus||0);
       const rawMessage=String(error?.message||"Provider response was not received.").replace(/[\\r\\n\\t]+/g," ").replace(/(?:\\+?256|0)7\\d{8}/g,"[redacted phone]").slice(0,200);
+      const airtelPaused=/airtel\\s+money\\s+uganda/i.test(rawMessage)&&/paused/i.test(rawMessage)&&/nothing was sent/i.test(rawMessage)&&/nothing was taken/i.test(rawMessage);
       const diagnostic=providerHttpStatus
-        ? "ObPay rejected/blocked payout request (HTTP "+providerHttpStatus+")"+(error?.providerCode?" code "+String(error.providerCode).slice(0,40):"")+": "+rawMessage
+        ? "SNAP PAY provider rejected/blocked payout request (HTTP "+providerHttpStatus+")"+(error?.providerCode?" code "+String(error.providerCode).slice(0,40):"")+": "+rawMessage
         : "Payout submission outcome uncertain: "+rawMessage;
+      if(airtelPaused){
+        const row=await env.DB.prepare("SELECT * FROM withdrawal_requests WHERE id=?").bind(id).first();
+        await releaseWithdrawal(env,row,"SNAP PAY confirmed Airtel Money Uganda payout service temporarily paused; provider confirmed no funds were sent or taken");
+        console.warn("SNAP PAY Airtel Money Uganda payout temporarily paused:",reference);
+        return json({error:"SNAP PAY is temporarily unable to process Airtel Money Uganda withdrawals. Please try again later. Your wallet balance has been restored; no payment was sent.",reference},503);
+      }
       await env.DB.prepare("UPDATE withdrawal_requests SET review_note=?,updated_at=? WHERE id=? AND status='approved'")
         .bind(diagnostic,new Date().toISOString(),id).run();
-      console.error("Automatic ObPay payout submission/reconciliation deferred:",reference,diagnostic);
-      return json({ok:true,reference,status:"processing",grossAmount:amount,taxAmount:tax,payoutAmount,message:"Your payout is being checked. Do not submit it again."},202);
+      console.error("Automatic SNAP PAY payout submission/reconciliation deferred:",reference,diagnostic);
+      return json({ok:true,reference,status:"processing",grossAmount:amount,taxAmount:tax,payoutAmount,message:"Your SNAP PAY withdrawal is being checked. Do not submit it again."},202);
     }
   }
   if (request.method === "POST" && url.pathname === "/api/investor/investments") {
