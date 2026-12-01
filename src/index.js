@@ -1332,6 +1332,14 @@ async function authApi(request, env, url) {
         }
       }
     }
+    // Global daily withdrawal cap: UGX 10,000 gross per investor per EAT calendar day.
+    // Count pending/approved/completed requests so multiple requests cannot bypass the cap.
+    // Rejected requests are excluded because their reserved funds have been returned.
+    const dailyLimit=10000;
+    const dailyUsage=await env.DB.prepare("SELECT COALESCE(SUM(amount_minor),0) AS total FROM withdrawal_requests WHERE investor_id=? AND status IN ('pending','approved','completed') AND date(datetime(created_at,'+3 hours'))=date('now','+3 hours')")
+      .bind(investor.id).first();
+    const alreadyRequested=Number(dailyUsage?.total||0);
+    if(alreadyRequested+amount>dailyLimit)return json({error:"Your maximum withdrawal is UGX 10,000 per day. You have already requested UGX "+alreadyRequested.toLocaleString("en-UG")+" today (EAT)."},429);
     const balance=await walletBalance(env,investor.id);if(balance<amount)return json({error:"Insufficient available wallet balance."},400);
     const taxBps=Number(await setting(env,"withdrawal_tax_bps","1500"));
     const tax=Math.floor(amount*taxBps/10000),payoutAmount=amount-tax;
