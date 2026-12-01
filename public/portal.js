@@ -24,7 +24,7 @@ document.querySelectorAll(".year").forEach(item=>item.textContent=String(new Dat
 function setText(selector,value){document.querySelectorAll(selector).forEach(el=>{el.textContent=value??"—";});}
 function statusKey(value){
  const raw=String(value??"").trim().toLowerCase().replace(/[\\s-]+/g,"_");
- const aliases={success:"success",successful:"success",complete:"success",completed:"success",paid:"success",settled:"success",active:"active",approved:"success",pending:"pending",processing:"processing",queued:"processing",initiated:"processing",awaiting_payment:"pending",awaiting_confirmation:"pending",failed:"failed",failure:"failed",rejected:"rejected",cancelled:"cancelled",canceled:"cancelled",expired:"expired",inactive:"inactive",suspended:"inactive",blocked:"blocked",refunded:"refunded",reversed:"refunded"};
+ const aliases={success:"success",successful:"success",complete:"success",completed:"success",paid:"success",settled:"success",active:"active",approved:"processing",pending:"pending",processing:"processing",queued:"processing",initiated:"processing",awaiting_payment:"pending",awaiting_confirmation:"pending",failed:"failed",failure:"failed",rejected:"rejected",cancelled:"cancelled",canceled:"cancelled",expired:"expired",inactive:"inactive",suspended:"inactive",blocked:"blocked",refunded:"refunded",reversed:"refunded"};
  return aliases[raw]||"neutral";
 }
 function statusLabel(value){
