@@ -521,8 +521,16 @@ async function verifyObpayPayoutTransaction(env, reference, withdrawal) {
   const currency=String(data.currency||data.currency_code||"").toUpperCase();
   const transactionId=String(data.transaction_id||data.transactionId||data.provider_transaction_id||data.providerTransactionId||data.oboTransactionId||data.id||"");
   const expectedAmount=Number(withdrawal.payout_amount_minor??(Number(withdrawal.amount_minor)-Number(withdrawal.tax_amount_minor||0)));
-  if(actualReference!==reference||rawAmount===undefined||!Number.isSafeInteger(Number(rawAmount))||Number(rawAmount)!==expectedAmount||currency!=="UGX"||!transactionId) {
-    throw new Error("ObPay payout verification did not exactly match merchant reference, recipient amount, UGX currency and provider transaction ID; withdrawal remains reserved.");
+  const mismatches=[];
+  if(actualReference!==reference)mismatches.push("merchant reference mismatch or missing");
+  if(rawAmount===undefined||rawAmount===null)mismatches.push("recipient amount missing");
+  else if(!Number.isSafeInteger(Number(rawAmount)))mismatches.push("recipient amount is not an integer");
+  else if(Number(rawAmount)!==expectedAmount)mismatches.push("recipient amount mismatch (expected minor units "+expectedAmount+", provider returned "+Number(rawAmount)+")");
+  if(currency!=="UGX")mismatches.push("currency mismatch or missing (provider returned "+(currency||"blank")+")");
+  if(!transactionId)mismatches.push("provider transaction ID missing");
+  if(mismatches.length){
+    const keys=Object.keys(data||{}).filter(key=>!/phone|name|email|token|secret|account|address/i.test(key)).slice(0,30);
+    throw new Error("ObPay payout verification needs investigation: "+mismatches.join("; ")+". Available response fields: "+keys.join(", ")+". Funds remain reserved.");
   }
   // Only compare fields explicitly identifying the payout beneficiary. ObPay's
   // generic phone/phone_number fields can describe the transaction initiator.
