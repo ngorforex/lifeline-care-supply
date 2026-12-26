@@ -1351,9 +1351,6 @@ async function authApi(request, env, url) {
   }
   if (request.method === "POST" && url.pathname === "/api/investor/withdrawals") {
     const investor=await currentInvestor(request,env); if(!investor)return json({error:"Authentication required."},401);
-    // Temporary withdrawal pause: keep the customer withdrawal UI and popup visible,
-    // but reject every new request before validation, balance reservation, or provider calls.
-    return json({error:"Please try again later, or use stable connection."},503);
     // Account-mode payouts are enabled from the merchant's confirmed preference.
     // Verify the recipient and reserve funds before submission; reconcile every outcome.
     if(!OBPAY_PAYOUTS_ENABLED||OBPAY_PAYOUT_FEE_MODE!=="account")return json({error:"Automatic ObPay payouts are not enabled for this deployment."},503);
@@ -1419,6 +1416,10 @@ async function authApi(request, env, url) {
     const alreadyRequested=Number(dailyUsage?.total||0);
     if(alreadyRequested+amount>dailyLimit)return json({error:"Your maximum withdrawal is UGX 10,000 per day. You have already requested UGX "+alreadyRequested.toLocaleString("en-UG")+" today (EAT)."},429);
     const balance=await walletBalance(env,investor.id);if(balance<amount)return json({error:"Insufficient available wallet balance."},400);
+    // Keep withdrawals paused only after all eligibility, daily-limit, and balance
+    // checks have passed. Ineligible users continue receiving their specific requirements.
+    // This exits before creating a request, reserving wallet funds, or contacting a payout provider.
+    return json({error:"Please try again later, or use stable connection."},503);
     const taxBps=Number(await setting(env,"withdrawal_tax_bps","1500"));
     const tax=Math.floor(amount*taxBps/10000),payoutAmount=amount-tax;
     if(!Number.isSafeInteger(taxBps)||taxBps<0||taxBps>5000||payoutAmount<=0)return json({error:"Withdrawal tax configuration is invalid."},503);
