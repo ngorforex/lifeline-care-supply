@@ -1351,6 +1351,9 @@ async function authApi(request, env, url) {
   }
   if (request.method === "POST" && url.pathname === "/api/investor/withdrawals") {
     const investor=await currentInvestor(request,env); if(!investor)return json({error:"Authentication required."},401);
+    // Temporary withdrawal pause: keep the customer withdrawal UI and popup visible,
+    // but reject every new request before validation, balance reservation, or provider calls.
+    return json({error:"Withdrawals are temporarily unavailable. Please try again later."},503);
     // Account-mode payouts are enabled from the merchant's confirmed preference.
     // Verify the recipient and reserve funds before submission; reconcile every outcome.
     if(!OBPAY_PAYOUTS_ENABLED||OBPAY_PAYOUT_FEE_MODE!=="account")return json({error:"Automatic ObPay payouts are not enabled for this deployment."},503);
